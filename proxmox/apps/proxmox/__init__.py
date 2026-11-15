@@ -11,7 +11,7 @@ except Exception:
 # Note the case-sensitivity of this {NAME} when constructing the f'A:apps/{NAME}/resources/
 # https://dock.myvobot.com/developer/getting_started/#important-resource-file-path-configuration
 NAME = "proxmox"
-VERSION = "1.0.8"
+VERSION = "1.0.9"
 __version__ = VERSION
 GIT_COMMIT = "unknown"  # stamped at deploy time from `git rev-parse --short HEAD`
 ICON = "A:apps/proxmox/resources/icon.png"
@@ -197,7 +197,9 @@ async def fetch_proxmox_data():
         url = f"https://{PVE_HOST}/api2/json/nodes/{NODE_NAME}/status"
         resp = None
         try:
-            resp = requests.get(url, headers=headers, timeout=5)
+            # Short: this is the reachability probe, and a failure here skips the other
+            # three calls entirely, so an unreachable host blocks the screen for 3s at most.
+            resp = requests.get(url, headers=headers, timeout=3)
             if resp.status_code != 200:
                 # PVE returns 500 (not 404) for an unknown node -- it tries to DNS
                 # resolve the name -- so a typo'd Node Name looks like a server fault.
@@ -857,9 +859,12 @@ async def on_stop():
 async def on_running_foreground():
     """App lifecycle: Called repeatedly when app is active (~200ms)"""
     global _last_fetch_time
-    
+
     now = utime.time()
-    if now - _last_fetch_time >= POLL_TIME:
+    # Once the host is persistently unreachable, probe far less often: every blocked
+    # attempt freezes the screen and the ESC button for its whole timeout.
+    interval = POLL_TIME if _consecutive_failures < _ERROR_THRESHOLD else max(POLL_TIME, 30)
+    if now - _last_fetch_time >= interval:
         _last_fetch_time = now
         await fetch_proxmox_data()
         # Update UI in-place with fresh data (no full rebuild).

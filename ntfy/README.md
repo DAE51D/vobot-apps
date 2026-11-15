@@ -51,7 +51,7 @@ Configure via the web interface at http://192.168.1.32/apps/ntfy:
 - **Server URL:** Your ntfy server (e.g., `http://ntfy.home.lan` or `https://ntfy.home.lan` — self-signed HTTPS works fine too, see note below)
 - **Topic(s):** Comma-separated topics (e.g., `general` or `alerts,builds`). ntfy requires at least one topic; wildcards/all-topics are not supported.
 - **Fetch Interval:** Polling frequency in seconds (2-120, default 10)
-- **Max Cached Messages:** Number of messages to store (1-20, default 5)
+- **Max Cached Messages:** Number of messages to store (1-50, default 50)
 - **Connection Mode:** Polling or Long-poll (SSE removed)
 
 💡 **Good to know:** if your ntfy server is set up for HTTPS with a self-signed cert, you can just use the `https://` URL directly — no extra config needed. The Vobot's `urequests` doesn't validate TLS certificates at all (no chain check, no hostname check — confirmed by hitting `self-signed.badssl.com` and getting a clean `200`), so self-signed HTTPS already works out of the box.
@@ -195,7 +195,7 @@ The app supports two message delivery methods (configure via web settings):
 ### Polling
 - Fetches messages every N seconds (configurable, default 10s)
 - Simple and reliable
-- Uses `/json?poll=1&since=24h` endpoint
+- First fetch uses `/json?poll=1&since=24h`; later fetches ask only for messages newer than the last one seen
 - **Use when:** You don't mind slight delays (10+ seconds)
 
 ### Long-poll (Default)

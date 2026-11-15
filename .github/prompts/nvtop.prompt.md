@@ -70,7 +70,9 @@ A 4-page app (scroll wheel cycles pages manually; Gauges/History also auto-cycle
 - Header label: GPU name + driver version
 
 **Page 2 — History chart**
-- Rolling line chart (`lv.chart`, LVGL 9.1 — see copilot app's stacked-chart notes for `TYPE.LINE` vs `TYPE.BAR` being per-chart not per-series) of five series, matching knvtop/onvtop (colors and scales): GPU % (#4d9fff), MEM = mem_used/mem_total % (#e8c33a), temp raw 0-100 (#b07fe8), power as % of `power_cap_w` or of 100 W (#3ddc84), host CPU % from `sys.cpu` (#ff8c42), over the last N samples
+- Rolling line chart (`lv.chart`, LVGL 9.1 — see copilot app's stacked-chart notes for `TYPE.LINE` vs `TYPE.BAR` being per-chart not per-series) of five series, matching knvtop/onvtop/turzx-nvtop (the "Shared look" table in the nvstats-service README: same order, colors and scales): GPU % (#4d9fff), GTT = mem_used/mem_total % (#e8c33a), temp raw 0-100 (#b07fe8), power as % of `power_cap_w` or of 100 W (#3ddc84), host CPU % from `sys.cpu` (#ff8c42), over the last N samples. The memory series and gauge are labelled GTT everywhere.
+- NPU (v1.3.0): when the sample carries an `npu` object (nvstats-service 1.1.0+, AMD XDNA), a sixth pink line (#ec60a0, `npu.util`) and an "NPU" legend label are added the first time it is seen (`_ensure_npu_ui`); hosts without an NPU never get them. The Details page gets one NPU line (util @ clock, or `N/A (reason)` when `readable` is false) and NPU processes (`type: ["npu"]`) are tagged `NPU:` on the Processes page, with one of the four rows reserved for them. The Gauges page is unchanged (no free quadrant).
+- Smoothing (v1.3.0): `lv.chart` can't place points by time like the canvas clients, so each new sample eases the whole line from the previous rows to the new ones over `CHART_ANIM_STEPS` foreground ticks (~1.2 s) instead of snapping, plus rounded line joins.
 - 30-sample rolling window, about 150s at the default 5s poll interval (keep the buffer small for the memory-constrained device)
 - Y axis 0–100 (every series is a percentage or a 0-100 value, so no dual-axis complexity)
 
@@ -104,6 +106,8 @@ Same shape as the `proxmox` app's `urequests` fetch: minimal headers, `Connectio
 - Install/redeploy from a checkout of that repo: `./install.sh --http --bind 0.0.0.0 --port 8039` (desktop host) or `sudo ./install.sh --system --port 8039` (headless). The installer stamps the build commit and removes the legacy `vobot-gpu-daemon`.
 
 ## Implementation status
+
+**v1.3.0 (2026-11-15):** NPU support, GTT label, shared palette/order, eased history line (see Page 2). Uploaded to the dock and boots cleanly; the new UI paths still need an on-device look (point Server at `http://evo-x2.home.lan:8039` for the NPU).
 
 **Current release: v1.1.0 (2026-11-02).** The 4-page cycle, encoder paging, chart rendering, gauges/history/details/processes, and offline behavior have been verified on-device. The offline behavior was tested by stopping and restarting the daemon on `evox2`.
 

@@ -13,7 +13,7 @@ try:
 except Exception:
     asyncio = None
 
-VERSION = "1.1.3"
+VERSION = "1.2.0"
 __version__ = VERSION  # Expose version for web UI
 GIT_COMMIT = "unknown"  # stamped at deploy time from `git rev-parse --short HEAD`
 NAME = "ntfy"
@@ -100,7 +100,10 @@ last_time_seen = 0
 # (e.g. weekly LXC backup). Mirrors the "toggle WiFi off/on" fix needed on Android.
 consecutive_failures = 0
 WIFI_BOUNCE_THRESHOLD = 3   # consecutive failed fetches before bouncing WiFi
-WIFI_BOUNCE_COOLDOWN = 30   # seconds to wait before allowing another bounce
+WIFI_BOUNCE_COOLDOWN = 120  # seconds to wait before allowing another bounce
+WIFI_RECOVERY = True        # setting: allow the bounce at all
+ever_connected = False      # only bounce once the server has answered at least once, so a
+                            # not-yet-configured server never knocks the whole Dock offline
 last_bounce_time = -999
 
 
@@ -391,7 +394,7 @@ async def on_start():
     """Called when app starts - set up UI and load config"""
     global scr, banner, banner_icon, banner_label, counter_label, time_label, status_dot
     global content_panel, content_label, mode_dot, footer_label, pager_dots, recolor_ok, FONT_SMALL
-    global NTFY_SERVER, NTFY_TOPIC, MAX_MESSAGES, fetch_interval, CONNECTION_MODE, last_fetch_time
+    global NTFY_SERVER, NTFY_TOPIC, MAX_MESSAGES, fetch_interval, CONNECTION_MODE, last_fetch_time, WIFI_RECOVERY
 
     # Force an immediate fetch on the next foreground tick instead of waiting out
     # whatever's left of the throttle window from before the app was backgrounded.
@@ -437,6 +440,9 @@ async def on_start():
                     cm = cfg.get("connection_mode")
                     if isinstance(cm, str) and cm in ("polling", "long-poll"):
                         CONNECTION_MODE = cm
+                    wr = cfg.get("wifi_recovery")
+                    if isinstance(wr, bool):
+                        WIFI_RECOVERY = wr
             else:
                 print("WARNING: app_mgr is None - config will not load")
         except Exception as e:
@@ -573,7 +579,7 @@ async def on_start():
         print(f"ERROR: {e}")
 
 
-def wifi_bounce():
+async def wifi_bounce():
     """Toggle the WiFi radio off/on to clear a stale connection.
 
     The ntfy LXC restarting (weekly backup, host reboot) leaves the ESP32's
@@ -589,7 +595,10 @@ def wifi_bounce():
         print("ntfy: bouncing WiFi to recover stuck connection...")
         wlan.disconnect()
         wlan.active(False)
-        utime.sleep(1)
+        if asyncio:
+            await asyncio.sleep_ms(1000)  # yield instead of freezing the screen
+        else:
+            utime.sleep(1)
         wlan.active(True)
         wlan.connect()
         last_bounce_time = utime.time()
@@ -600,7 +609,7 @@ def wifi_bounce():
 async def on_running_foreground():
     """Called every ~200ms - fetch messages here, not on startup"""
     global last_fetch_time, messages, current_index, new_badge_time, last_time_seen
-    global consecutive_failures, last_bounce_time, scroll_mode
+    global consecutive_failures, last_bounce_time, scroll_mode, ever_connected
     global footer_state, footer_alt_time
 
     now = utime.time()
@@ -628,12 +637,12 @@ async def on_running_foreground():
         base_server = NTFY_SERVER.rstrip("/") or NTFY_SERVER
         path = f"{base_server}/{NTFY_TOPIC}/json"
 
-        if CONNECTION_MODE == "long-poll":
-            url = f"{path}?poll=1&since={last_time_seen or '24h'}"
-            print("Mode: Long-poll (subscription)")
-        else:
-            url = f"{path}?poll=1&since=24h"
-            print("Mode: Polling")
+        # Only the first fetch asks for the 24h backlog; after that both modes ask
+        # for what is newer than the last message seen, so a busy topic isn't
+        # re-downloaded (and held in RAM) on every poll.
+        incremental = bool(last_time_seen) and bool(messages)
+        url = f"{path}?poll=1&since={last_time_seen if incremental else '24h'}"
+        print("Mode: Long-poll (subscription)" if CONNECTION_MODE == "long-poll" else "Mode: Polling")
         print(f"GET {url}")
         set_mode_dot(busy=True)
         if asyncio:
@@ -654,6 +663,7 @@ async def on_running_foreground():
 
         if response.status_code == 200:
             consecutive_failures = 0
+            ever_connected = True
             print("Got 200, reading...")
 
             try:
@@ -676,9 +686,9 @@ async def on_running_foreground():
 
                         previous_latest_time = messages[0].get('time', 0) if messages else 0
 
-                        if CONNECTION_MODE == "long-poll":
+                        if incremental:
                             # Merge: new messages at front + keep old cached messages,
-                            # deduplicated by id so long-poll replays don't double up.
+                            # deduplicated by id so replays of the last message don't double up.
                             new_messages.reverse()  # Newest first
                             existing_ids = {msg.get('id') for msg in messages if msg.get('id')}
                             unique_new = []
@@ -691,7 +701,7 @@ async def on_running_foreground():
                             messages = unique_new + messages
                             messages = messages[:MAX_MESSAGES]
                         else:
-                            # Polling: take the latest MAX_MESSAGES from the server response
+                            # First fetch: take the latest MAX_MESSAGES from the server response
                             # (new_messages is oldest-first; slice the tail, then reverse to newest-first)
                             messages = new_messages[-MAX_MESSAGES:]
                             messages.reverse()  # Newest first
@@ -709,10 +719,10 @@ async def on_running_foreground():
 
                         print(f"Loaded {len(messages)} messages")
                         update_display()
-                    else:
+                    elif not incremental:
                         messages = []
                         update_display()
-                else:
+                elif not incremental:
                     messages = []
                     update_display()
 
@@ -733,9 +743,10 @@ async def on_running_foreground():
         update_display()
 
     print(f"ntfy: consecutive_failures={consecutive_failures}")
-    if (consecutive_failures >= WIFI_BOUNCE_THRESHOLD
+    if (WIFI_RECOVERY and ever_connected
+            and consecutive_failures >= WIFI_BOUNCE_THRESHOLD
             and (now - last_bounce_time) >= WIFI_BOUNCE_COOLDOWN):
-        wifi_bounce()
+        await wifi_bounce()
 
 
 async def on_stop():
@@ -792,6 +803,13 @@ def get_settings_json():
                 "name": "connection_mode",
                 "options": [("Polling", "polling"), ("Long-poll", "long-poll")],
                 "tip": "Polling checks periodically; Long-poll waits for new messages"
+            },
+            {
+                "type": "switch",
+                "default": True,
+                "caption": "Wi-Fi Recovery",
+                "name": "wifi_recovery",
+                "tip": "After 3 failed fetches (and only once the server has answered before), toggle the Dock's Wi-Fi off/on to clear a stale connection. This briefly takes the whole Dock offline; turn off if your server is often unreachable."
             }
         ]
     }

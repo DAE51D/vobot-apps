@@ -6,13 +6,14 @@ import utime
 # Note the case-sensitivity of this {NAME} when constructing the f'A:apps/{NAME}/resources/
 # https://dock.myvobot.com/developer/getting_started/#important-resource-file-path-configuration
 NAME = "nvtop"
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 __version__ = VERSION
 GIT_COMMIT = "unknown"  # stamped at deploy time from `git rev-parse --short HEAD`
 ICON = "A:apps/nvtop/resources/icon.png"
 CAN_BE_AUTO_SWITCHED = True
 
 _SCR_WIDTH, _SCR_HEIGHT = peripherals.screen.screen_resolution
+_HIST_SLOT_W = (_SCR_WIDTH - 12) // 6  # legend slots: GPU GTT TMP PWR CPU, plus NPU when the host has one
 
 # Default settings (see get_settings_json / .github/prompts/nvtop.prompt.md)
 SERVER = "http://proxmox.home.lan:8039"  # nvstats-service HTTP API (https://github.com/DAE51D/nvstats-service)
@@ -22,6 +23,7 @@ PAGE_CYCLE_SECONDS = 5  # seconds between auto page cycles
 AUTO_CYCLE = True
 
 HISTORY_POINTS = 30  # ~150s of history at the default 5s poll interval
+CHART_ANIM_STEPS = 6  # foreground ticks (~200ms each) to ease the history lines to a new sample
 NUM_PAGES = 4
 AUTO_CYCLE_PAGES = 2
 
@@ -48,6 +50,9 @@ _hist_mem = []
 _hist_temp = []
 _hist_power = []
 _hist_cpu = []
+_hist_npu = []
+_chart_prev = {}  # chart rows as they were before the newest sample, the start of the ease
+_chart_anim_progress = 1.0  # 0..1 from the previous rows to the current ones
 _metrics = {
     'name': '',
     'driver': '',
@@ -72,6 +77,13 @@ _metrics = {
     'pstate': '?',
     'throttle': 'None',
     'processes': [],
+    'npu_present': False,
+    'npu_readable': False,
+    'npu_name': '',
+    'npu_reason': '',
+    'npu_util': 0,
+    'npu_clock_mhz': 0,
+    'npu_clock_max_mhz': 0,
     'daemon_commit': '?',
     'daemon_version': '?',
     'daemon_backend': '?',
@@ -185,6 +197,10 @@ def _clear_telemetry():
     _hist_temp.clear()
     _hist_power.clear()
     _hist_cpu.clear()
+    _hist_npu.clear()
+    _chart_prev.clear()
+    _metrics['npu_readable'] = False
+    _metrics['npu_util'] = 0
     _metrics['util'] = 0
     _metrics['mem_pct'] = 0
     _metrics['mem_activity'] = 0
@@ -204,7 +220,8 @@ def _clear_telemetry():
 
 async def fetch_gpu_data():
     """Fetch the minimal GPU sample from the configured nvstats-service."""
-    global _metrics, _hist_util, _hist_mem, _hist_temp, _hist_power, _hist_cpu
+    global _metrics, _hist_util, _hist_mem, _hist_temp, _hist_power, _hist_cpu, _hist_npu
+    global _chart_prev, _chart_anim_progress
 
     headers = {
         "Accept": "application/json",
@@ -269,24 +286,53 @@ async def fetch_gpu_data():
                 'gpu_mem_mib': float(p.get('vram_kb') or 0) / 1024.0,
                 'cpu_percent': p.get('cpu_pct'),
                 'command': str(p.get('cmdline') or name),
+                'is_npu': 'npu' in (p.get('type') or []),
             })
         norm.sort(key=lambda item: item.get('gpu_mem_mib') or 0, reverse=True)
-        _metrics['processes'] = norm[:4]
+        # NPU processes often report no memory and would sort last, so one of the
+        # four rows is reserved for them (same idea as nvstats' own minimal view).
+        npu_procs = [p for p in norm if p['is_npu']][:1]
+        _metrics['processes'] = [p for p in norm if not p['is_npu']][:4 - len(npu_procs)] + npu_procs
+
+        # npu is null/absent on hosts without one; every NPU element stays hidden then.
+        npu = data.get('npu')
+        if isinstance(npu, dict):
+            _metrics['npu_present'] = True
+            _metrics['npu_readable'] = bool(npu.get('readable'))
+            _metrics['npu_name'] = str(npu.get('name') or 'NPU')
+            _metrics['npu_reason'] = str(npu.get('reason') or '')
+            _metrics['npu_util'] = float(npu.get('util') or 0) if _metrics['npu_readable'] else 0
+            _metrics['npu_clock_mhz'] = int(npu.get('clock_mhz') or 0)
+            _metrics['npu_clock_max_mhz'] = int(npu.get('clock_max_mhz') or 0)
+        else:
+            _metrics['npu_present'] = False
+            _metrics['npu_readable'] = False
 
         _metrics['cpu'] = float((data.get('sys') or {}).get('cpu') or 0)
         # Same five series and scales as knvtop/onvtop: GPU %, MEM %, temp (0-100 C),
         # power as % of the power cap (of 100 W when there is no cap), host CPU %.
         pwr_pct = _metrics['power_draw'] * 100 / (_metrics['power_limit'] or 100)
-        for hist, v in (
+        # Remember the rows as drawn now so the chart can ease to the new sample.
+        _chart_prev = {
+            'util': _chart_row(_hist_util), 'mem': _chart_row(_hist_mem),
+            'temp': _chart_row(_hist_temp), 'power': _chart_row(_hist_power),
+            'cpu': _chart_row(_hist_cpu), 'npu': _chart_row(_hist_npu),
+        }
+        _chart_anim_progress = 0.0
+        series_vals = [
             (_hist_util, _metrics['util']),
             (_hist_mem, _metrics['mem_pct']),
             (_hist_temp, _metrics['temp']),
             (_hist_power, min(100, pwr_pct)),
             (_hist_cpu, _metrics['cpu']),
-        ):
+        ]
+        if _metrics['npu_present']:
+            series_vals.append((_hist_npu, _metrics['npu_util']))
+        for hist, v in series_vals:
             hist.append(v)
             if len(hist) > HISTORY_POINTS:
                 hist.pop(0)
+        _ensure_npu_ui()
 
         _mark_fetch_result(True)
         return True
@@ -400,6 +446,7 @@ def _ensure_styles():
         'h_temp': lv.color_hex(0xB07FE8),
         'h_power': lv.color_hex(0x3DDC84),
         'h_cpu': lv.color_hex(0xFF8C42),
+        'h_npu': lv.color_hex(0xEC60A0),
         'c_red': lv.color_hex(0xFF6B6B),
     }
 
@@ -476,7 +523,7 @@ def _ensure_ui():
     mem_pct_label.align(lv.ALIGN.TOP_MID, 0, 28)
     mem_pct_label.set_style_text_color(_styles['c_white'], 0)
     mem_text_label = lv.label(tr)
-    mem_text_label.set_text("MEM")
+    mem_text_label.set_text("GTT")
     mem_text_label.align(lv.ALIGN.TOP_MID, 0, 48)
     mem_text_label.set_style_text_color(_styles['c_accent'], 0)
 
@@ -509,11 +556,11 @@ def _ensure_ui():
     mem_usage_bar.set_style_bg_color(_styles['c_accent'], lv.PART.INDICATOR)
 
     # --- Page 1: History chart ---
-    for _i, (_txt, _key) in enumerate((("GPU", 'h_gpu'), ("MEM", 'h_mem'), ("TMP", 'h_temp'),
+    for _i, (_txt, _key) in enumerate((("GPU", 'h_gpu'), ("GTT", 'h_mem'), ("TMP", 'h_temp'),
                                       ("PWR", 'h_power'), ("CPU", 'h_cpu'))):
         _lbl = lv.label(page_history)
         _lbl.set_text(_txt)
-        _lbl.align(lv.ALIGN.TOP_LEFT, 6 + _i * 62, 4)
+        _lbl.align(lv.ALIGN.TOP_LEFT, 6 + _i * _HIST_SLOT_W, 4)
         _lbl.set_style_text_color(_styles[_key], 0)
 
     chart = lv.chart(page_history)
@@ -528,6 +575,10 @@ def _ensure_ui():
     chart.set_style_border_opa(lv.OPA.COVER, lv.PART.MAIN)
     chart.set_style_pad_all(4, lv.PART.MAIN)
     chart.set_type(lv.chart.TYPE.LINE)
+    try:
+        chart.set_style_line_rounded(True, lv.PART.ITEMS)  # rounded joins, like the other nvtop clients
+    except Exception:
+        pass
     chart.set_point_count(HISTORY_POINTS)
     try:
         chart.set_axis_range(lv.chart.AXIS.PRIMARY_Y, 0, 100)
@@ -653,6 +704,8 @@ def _ensure_ui():
         'temp_series': temp_series,
         'power_series': power_series,
         'cpu_series': cpu_series,
+        'npu_series': None,  # created by _ensure_npu_ui() once a host reports an NPU
+        'npu_label': None,
         'details_header': details_header,
         'details_body': details_body,
         'process_header': process_header,
@@ -687,28 +740,49 @@ def _set_page_visible(page_index):
             page.add_flag(lv.obj.FLAG.HIDDEN)
 
 
-def _fill_history_chart():
-    """Push the rolling history buffers into the Page 1 chart series."""
-    chart = _ui['chart']
-    series = (
-        (_ui['util_series'], _hist_util),
-        (_ui['mem_series'], _hist_mem),
-        (_ui['temp_series'], _hist_temp),
-        (_ui['power_series'], _hist_power),
-        (_ui['cpu_series'], _hist_cpu),
-    )
-    n = len(_hist_util)
-    # Right-align history so newest points appear at the right edge; before
-    # the first sample every point is 0.
+def _ensure_npu_ui():
+    """Add the NPU legend label and chart line the first time a host reports an NPU.
+    Hosts without one never get these, so nothing NPU-related is drawn there."""
+    if _ui is None or _ui.get('npu_series') is not None or not _metrics['npu_present']:
+        return
+    lbl = lv.label(_ui['page_history'])
+    lbl.set_text("NPU")
+    lbl.align(lv.ALIGN.TOP_LEFT, 6 + 5 * _HIST_SLOT_W, 4)
+    lbl.set_style_text_color(_styles['h_npu'], 0)
+    _ui['npu_label'] = lbl
+    _ui['npu_series'] = _ui['chart'].add_series(_styles['h_npu'], lv.chart.AXIS.PRIMARY_Y)
+
+
+def _chart_row(hist):
+    """History right-aligned into HISTORY_POINTS slots so the newest point sits at
+    the right edge; slots before the first sample repeat it (0 when empty)."""
+    n = len(hist)
     pad = HISTORY_POINTS - n
-    for ser, hist in series:
+    if n <= 0:
+        return [0] * HISTORY_POINTS
+    return [int(hist[i - pad if i >= pad else 0]) for i in range(HISTORY_POINTS)]
+
+
+def _fill_history_chart():
+    """Push the history into the Page 1 chart, easing from the previous rows to
+    the current ones by _chart_anim_progress so a new sample slides in instead of
+    snapping (lv.chart can't position points by time like the other clients do)."""
+    chart = _ui['chart']
+    t = _chart_anim_progress
+    series = [
+        ('util', _ui['util_series'], _hist_util),
+        ('mem', _ui['mem_series'], _hist_mem),
+        ('temp', _ui['temp_series'], _hist_temp),
+        ('power', _ui['power_series'], _hist_power),
+        ('cpu', _ui['cpu_series'], _hist_cpu),
+    ]
+    if _ui.get('npu_series') is not None:
+        series.append(('npu', _ui['npu_series'], _hist_npu))
+    for key, ser, hist in series:
+        target = _chart_row(hist)
+        prev = _chart_prev.get(key) or target
         for i in range(HISTORY_POINTS):
-            src = i - pad
-            if n <= 0:
-                v = 0
-            else:
-                v = int(hist[src if src >= 0 else 0])
-            chart.set_value_by_id(ser, i, v)
+            chart.set_value_by_id(ser, i, int(prev[i] + (target[i] - prev[i]) * t))
     if hasattr(chart, 'refresh'):
         chart.refresh()
 
@@ -752,7 +826,8 @@ def _format_process_block(p):
         arg_lines.append(cur)
 
     cpu_txt = f"{cpu:.0f}%" if isinstance(cpu, (int, float)) else "?"
-    lines = [argv0, f"GPU: {gm:.0f} MiB / CPU: {cpu_txt} / PID: {pid}"]
+    device = "NPU" if p.get('is_npu') else "GPU"
+    lines = [argv0, f"{device}: {gm:.0f} MiB / CPU: {cpu_txt} / PID: {pid}"]
     lines.extend(arg_lines)
     return "\n".join(lines)
 
@@ -797,7 +872,7 @@ def _update_ui_for_current_page():
         _ui['power_label'].set_text(power_text)
         _ui['power_bar'].set_value(min(100, power_pct), lv.ANIM.OFF)
 
-        _ui['mem_usage_label'].set_text(f"Mem: {mem_used_gb:.1f}/{mem_total_gb:.1f}G")
+        _ui['mem_usage_label'].set_text(f"GTT: {mem_used_gb:.1f}/{mem_total_gb:.1f}G")
         _ui['mem_usage_bar'].set_value(min(100, mem_pct), lv.ANIM.OFF)
 
     elif _current_page == 1:
@@ -832,6 +907,14 @@ def _update_ui_for_current_page():
             f"PCIe: Gen{pcie_gen}x{pcie_width} (max Gen{pcie_gen_max}x{pcie_width_max})",
             f"State: {pstate}",
             f"Throttle: {throttle}",
+        ]
+        if _metrics['npu_present']:
+            npu_name = _metrics['npu_name'] or "NPU"
+            if _metrics['npu_readable']:
+                lines.append(f"{npu_name}: {_metrics['npu_util']:.0f}% @ {_metrics['npu_clock_mhz']}/{_metrics['npu_clock_max_mhz']} MHz")
+            else:
+                lines.append(f"{npu_name}: N/A ({_metrics['npu_reason'] or 'unreadable'})")
+        lines += [
             f"nvstats: v{daemon_version}/{daemon_backend} ({daemon_commit})",
             f"App: {VERSION} ({GIT_COMMIT})",
         ]
@@ -923,7 +1006,7 @@ async def on_stop():
 
 async def on_running_foreground():
     """App lifecycle: Called repeatedly when app is active (~200ms)"""
-    global _last_fetch_time, _last_page_cycle_time, _current_page
+    global _last_fetch_time, _last_page_cycle_time, _current_page, _chart_anim_progress
 
     now = utime.time()
 
@@ -931,6 +1014,10 @@ async def on_running_foreground():
         _last_fetch_time = now
         await fetch_gpu_data()
         _update_ui_for_current_page()
+
+    if _current_page == 1 and _ui is not None and _chart_anim_progress < 1.0:
+        _chart_anim_progress = min(1.0, _chart_anim_progress + 1.0 / CHART_ANIM_STEPS)
+        _fill_history_chart()
 
     if _process_scroll_mode:
         # Keep deferring the auto-cycle deadline while actively reading a long
