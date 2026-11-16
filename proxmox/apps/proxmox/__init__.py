@@ -3,6 +3,7 @@ import peripherals
 import urequests as requests
 import ujson
 import utime
+import _thread
 try:
     import uasyncio as asyncio
 except Exception:
@@ -11,7 +12,7 @@ except Exception:
 # Note the case-sensitivity of this {NAME} when constructing the f'A:apps/{NAME}/resources/
 # https://dock.myvobot.com/developer/getting_started/#important-resource-file-path-configuration
 NAME = "proxmox"
-VERSION = "1.0.9"
+VERSION = "1.0.11"
 __version__ = VERSION
 GIT_COMMIT = "unknown"  # stamped at deploy time from `git rev-parse --short HEAD`
 ICON = "A:apps/proxmox/resources/icon.png"
@@ -61,6 +62,9 @@ _last_fetch_time = -999
 _current_page = 0  # 0=main dashboard, 1=debug data
 _ui = None  # Cached LVGL widget references for fast updates/page switches
 _consecutive_failures = 0
+_worker_busy = False  # a fetch thread is running
+_fetch_done = False   # worker finished a full fetch
+_ui_dirty = False     # worker has new metrics for the UI loop to draw
 # A lone timeout (esp. on the ~29KB rrddata payload, the slowest call over wifi+TLS
 # on this hardware) is normal and self-heals next cycle -- don't flash the alarming
 # red banner for that. Only surface it once real trouble persists across polls.
@@ -152,26 +156,73 @@ def get_settings_json():
         ]
     }
 
-async def _yield_and_check_exit():
-    """Give the event loop a slice between blocking HTTP calls so a pending ESC
-    press (which the single-threaded run loop can't process *during* a blocking
-    requests.get()) gets a chance to land, then report whether this fetch
-    should bail instead of firing another blocking call.
-    """
-    if asyncio:
-        try:
-            await asyncio.sleep_ms(0)
-        except Exception:
-            pass
+_stage = "-"  # which request the worker is on, for the error log
+
+
+def _get(label, url, headers, timeout):
+    """requests.get with a timing line, so a stalled stage is visible in the serial log."""
+    global _stage
+    _stage = label
+    t0 = utime.ticks_ms()
+    resp = requests.get(url, headers=headers, timeout=timeout)
+    print("pve %s: HTTP %s in %d ms" % (label, resp.status_code, utime.ticks_diff(utime.ticks_ms(), t0)))
+    return resp
+
+
+def _should_bail():
+    """True once the user has left the app, so the worker stops making more calls."""
     if _app_mgr is not None:
         # app_mgr.state: 2 == active/foreground; anything else means the user
-        # already navigated away (or is mid-exit), so stop making more calls.
+        # already navigated away (or is mid-exit).
         return getattr(_app_mgr, "state", 2) != 2
     return False
 
-async def fetch_proxmox_data():
-    """Fetch metrics from Proxmox API"""
-    global _metrics, PVE_HOST, NODE_NAME, API_TOKEN_ID, API_SECRET, _last_rrd_fetch_time, _consecutive_failures
+
+def _start_worker(fn):
+    """Run blocking network code on a thread so the UI loop (encoder, ESC / exit
+    button) never waits on a socket. The worker must not touch LVGL; it flags
+    _ui_dirty / _fetch_done for the UI loop instead. Falls back to running inline
+    if a thread can't be started."""
+    global _worker_busy
+    if _worker_busy:
+        return
+    _worker_busy = True
+
+    def _run():
+        global _worker_busy
+        try:
+            fn()
+        except Exception as e:
+            print(f"worker error: {e}")
+        finally:
+            _worker_busy = False
+
+    try:
+        try:
+            _thread.stack_size(24 * 1024)  # TLS handshakes need a big stack
+        except Exception:
+            pass
+        _thread.start_new_thread(_run, ())
+    except Exception as e:
+        print(f"worker start failed ({e}); fetching inline")
+        _run()
+
+
+def _fetch_worker():
+    global _fetch_done
+    fetch_proxmox_data()
+    _fetch_done = True
+
+
+def _request_fetch():
+    global _last_fetch_time
+    _last_fetch_time = utime.time()
+    _start_worker(_fetch_worker)
+
+
+def fetch_proxmox_data():
+    """Fetch metrics from Proxmox API. Runs on the worker thread: no LVGL calls here."""
+    global _metrics, PVE_HOST, NODE_NAME, API_TOKEN_ID, API_SECRET, _last_rrd_fetch_time, _consecutive_failures, _ui_dirty
 
     if not API_SECRET:
         return False
@@ -197,9 +248,9 @@ async def fetch_proxmox_data():
         url = f"https://{PVE_HOST}/api2/json/nodes/{NODE_NAME}/status"
         resp = None
         try:
-            # Short: this is the reachability probe, and a failure here skips the other
-            # three calls entirely, so an unreachable host blocks the screen for 3s at most.
-            resp = requests.get(url, headers=headers, timeout=3)
+            # Generous on purpose: a busy Proxmox host (load 10+) can take several seconds to answer,
+            # and the fetch runs on a worker thread so waiting no longer freezes the screen.
+            resp = _get("status", url, headers, 8)
             if resp.status_code != 200:
                 # PVE returns 500 (not 404) for an unknown node -- it tries to DNS
                 # resolve the name -- so a typo'd Node Name looks like a server fault.
@@ -241,10 +292,9 @@ async def fetch_proxmox_data():
         # Render immediately with what we have (CPU/RAM/uptime/disk/swap) rather than
         # waiting on the slower rrddata/qemu/lxc calls below -- this is what makes the
         # first load feel instant instead of sitting blank for several seconds.
-        _update_ui_for_current_page()
+        _ui_dirty = True
 
-        # Give a pending ESC a chance to land before the next blocking call.
-        if await _yield_and_check_exit():
+        if _should_bail():
             return True
         # This endpoint returns a larger payload; we throttle it a bit independently to reduce load.
         now = utime.time()
@@ -254,7 +304,7 @@ async def fetch_proxmox_data():
             resp = None
             try:
                 # Largest payload of the four calls; give it more slack than the default 5s.
-                resp = requests.get(url, headers=headers, timeout=8)
+                resp = _get("rrd", url, headers, 12)
                 if resp.status_code == 200:
                     rrd_data = resp.json().get('data', [])
                     if rrd_data:
@@ -272,15 +322,14 @@ async def fetch_proxmox_data():
                 if resp is not None:
                     resp.close()
 
-        # Give a pending ESC a chance to land before the next blocking call.
-        if await _yield_and_check_exit():
+        if _should_bail():
             return True
 
         # Get VM count
         url = f"https://{PVE_HOST}/api2/json/nodes/{NODE_NAME}/qemu"
         resp = None
         try:
-            resp = requests.get(url, headers=headers, timeout=5)
+            resp = _get("qemu", url, headers, 12)
             if resp.status_code == 200:
                 vms = resp.json().get('data', [])
                 _metrics['vm_total'] = len(vms)
@@ -288,17 +337,16 @@ async def fetch_proxmox_data():
         finally:
             if resp is not None:
                 resp.close()
-        _update_ui_for_current_page()
+        _ui_dirty = True
 
-        # Give a pending ESC a chance to land before the next blocking call.
-        if await _yield_and_check_exit():
+        if _should_bail():
             return True
 
         # Get LXC count
         url = f"https://{PVE_HOST}/api2/json/nodes/{NODE_NAME}/lxc"
         resp = None
         try:
-            resp = requests.get(url, headers=headers, timeout=5)
+            resp = _get("lxc", url, headers, 12)
             if resp.status_code == 200:
                 lxcs = resp.json().get('data', [])
                 _metrics['lxc_total'] = len(lxcs)
@@ -309,9 +357,8 @@ async def fetch_proxmox_data():
         
         return True
     except Exception as e:
-        print(f"Fetch error: {e}")
+        print(f"Fetch error at {_stage}: {e}")
         _record_failure(str(e))
-        return False
         return False
 
 def event_handler(e):
@@ -766,7 +813,7 @@ async def on_boot(apm):
 
 async def on_start():
     """App lifecycle: Called when user enters app"""
-    global _scr, _current_page, PVE_HOST, NODE_NAME, API_TOKEN_ID, API_SECRET, VM_THRESHOLD, LXC_THRESHOLD, THEME, _last_fetch_time, _last_rrd_fetch_time
+    global _scr, _current_page, PVE_HOST, NODE_NAME, API_TOKEN_ID, API_SECRET, VM_THRESHOLD, LXC_THRESHOLD, THEME, _last_rrd_fetch_time, _fetch_done
 
     # Reload settings every time app starts (in case user changed them via web UI)
     if _app_mgr:
@@ -834,12 +881,10 @@ async def on_start():
     _current_page = 0
     show_current_page()
     
-    # Fetch initial data in background (non-blocking so UI appears instantly)
-    await fetch_proxmox_data()
-    _last_fetch_time = utime.time()  # avoid an immediate duplicate fetch on the next foreground tick
-
-    # Update UI with fresh data
-    show_current_page()
+    # Fetch initial data on a worker thread; the foreground tick applies it as it lands,
+    # so entering (and leaving) the app never waits on the network.
+    _fetch_done = False
+    _request_fetch()
 
 async def on_stop():
     """App lifecycle: Called when user leaves app"""
@@ -858,14 +903,16 @@ async def on_stop():
 
 async def on_running_foreground():
     """App lifecycle: Called repeatedly when app is active (~200ms)"""
-    global _last_fetch_time
+    global _fetch_done, _ui_dirty
 
     now = utime.time()
     # Once the host is persistently unreachable, probe far less often: every blocked
     # attempt freezes the screen and the ESC button for its whole timeout.
     interval = POLL_TIME if _consecutive_failures < _ERROR_THRESHOLD else max(POLL_TIME, 30)
-    if now - _last_fetch_time >= interval:
-        _last_fetch_time = now
-        await fetch_proxmox_data()
+    if _ui_dirty or _fetch_done:
+        _ui_dirty = False
+        _fetch_done = False
         # Update UI in-place with fresh data (no full rebuild).
         _update_ui_for_current_page()
+    if now - _last_fetch_time >= interval and not _worker_busy:
+        _request_fetch()

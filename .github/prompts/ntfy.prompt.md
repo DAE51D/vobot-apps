@@ -363,3 +363,11 @@ From your Windows dev machine:
 ```powershell
 Invoke-WebRequest -Uri "http://ntfy.home.lan/general" -Method Post -Body "Hello from Vobot test via PowerShell"
 ```
+
+## Implementation notes (ntfy 1.2.2, 2026-11-15)
+
+- **Fetching:** the GET + JSON parse runs on a worker thread (`_start_worker(_fetch_worker, url, incremental)`); the UI loop applies the result in `_apply_fetch()`. The worker never touches LVGL or the message cache. The mode dot stays yellow for the whole request.
+- **Incremental fetches:** only the first fetch asks `since=24h`; afterwards both Polling and Long-poll modes ask `since=<last message time>` and merge (dedupe by id), so busy topics aren't re-downloaded each poll. An empty incremental reply keeps the cache.
+- **Wi-Fi recovery** (`wifi_bounce()`) is opt-in (default off), only runs after the server has answered once, has a 120 s cooldown, and no longer blocks (`asyncio.sleep_ms`).
+- **Footer counter:** `COUNTER_W` is 60 px with `LONG.CLIP`; at 46 px "10/14" wrapped onto a hidden second line and showed as "10/1".
+- Settings range for Max Cached Messages is 1-50 everywhere.

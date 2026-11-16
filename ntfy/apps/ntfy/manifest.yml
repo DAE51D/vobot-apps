@@ -1,6 +1,6 @@
 application:
   name: ntfy
-  version: 1.2.0
+  version: 1.2.2
   category: Utility
   icon: A:apps/ntfy/resources/icon.png
   description: Display notifications from ntfy server on Vobot Mini Dock

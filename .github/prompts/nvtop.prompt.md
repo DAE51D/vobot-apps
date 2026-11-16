@@ -97,7 +97,7 @@ Per `get_settings_json()` convention (no `setup.html`, no manifest `settings:` Y
 
 ## Device-Side Fetch Pattern
 
-Same shape as the `proxmox` app's `urequests` fetch: minimal headers, `Connection: close`, `timeout=5`, always `resp.close()` in a `finally`, try/except around the fetch setting an error flag the UI renders instead of crashing. A failed poll clears telemetry and graph history; after two consecutive failures, a full-screen black view displays "GPU OFFLINE" and the configured `/api/v1/sample` URL. A successful poll restores the normal pages. Do the first fetch in `on_start()` so pages aren't empty on entry; poll on the configured interval from `on_running_foreground()`, not every 200ms tick.
+The request runs on a worker thread (`_start_worker(_fetch_worker)`), not in `on_running_foreground()`, so the encoder and the exit button never wait on a socket. The worker does only `requests.get(..., timeout=5)` + `resp.json()` (minimal headers, `Connection: close`, `resp.close()` in a `finally`) and leaves the decoded dict (or `None` on failure) in `_fetch_data`, then sets `_fetch_done`. The foreground tick sees the flag and `apply_fetch_result()` folds it into `_metrics`/history on the UI side (the worker never touches LVGL or `_metrics`). A failed poll clears telemetry and graph history; after two consecutive failures, a full-screen black view displays "GPU OFFLINE" and the configured `/api/v1/sample` URL. A successful poll restores the normal pages. `on_start()` just calls `_request_fetch()` (no blocking first fetch); polling happens on the configured interval, one request in flight at a time (`_worker_busy`).
 
 ## nvstats-service status (reference only)
 
@@ -107,7 +107,7 @@ Same shape as the `proxmox` app's `urequests` fetch: minimal headers, `Connectio
 
 ## Implementation status
 
-**v1.3.0 (2026-11-15):** NPU support, GTT label, shared palette/order, eased history line (see Page 2). Uploaded to the dock and boots cleanly; the new UI paths still need an on-device look (point Server at `http://evo-x2.home.lan:8039` for the NPU).
+**v1.3.1 (2026-11-15):** NPU support, GTT label, shared palette/order, eased history line (see Page 2); fetch moved to a worker thread so ESC is instant. Uploaded to the dock and boots cleanly; the new UI paths still need an on-device look (point Server at `http://evo-x2.home.lan:8039` for the NPU).
 
 **Current release: v1.1.0 (2026-11-02).** The 4-page cycle, encoder paging, chart rendering, gauges/history/details/processes, and offline behavior have been verified on-device. The offline behavior was tested by stopping and restarting the daemon on `evox2`.
 

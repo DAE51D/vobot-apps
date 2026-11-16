@@ -2,6 +2,7 @@ import lvgl as lv
 import peripherals
 import urequests as requests
 import utime
+import _thread
 import clocktime
 try:
     import uasyncio as asyncio
@@ -11,7 +12,7 @@ except Exception:
 # Note the case-sensitivity of this {NAME} when constructing the f'A:apps/{NAME}/resources/
 # https://dock.myvobot.com/developer/getting_started/#important-resource-file-path-configuration
 NAME = "copilot"
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 __version__ = VERSION
 GIT_COMMIT = "unknown"  # stamped at deploy time from `git rev-parse --short HEAD`
 ICON = "A:apps/copilot/resources/icon.png"
@@ -45,6 +46,9 @@ _ui = None
 _styles = None
 FONT_SMALL = None
 _last_fetch_time = -999   # forces an immediate fetch on first on_running_foreground tick
+_worker_busy = False      # a fetch thread is running
+_fetch_done = False       # worker finished; _fetch_ok is waiting for the UI loop
+_fetch_ok = False
 _last_error = None
 _dot_hide_at = -999       # when to auto-hide the busy/result dot, or -999 if not scheduled
 
@@ -174,7 +178,7 @@ def _headers():
     }
 
 
-async def fetch_summary():
+def fetch_summary():
     """Current-month aggregate totals -> drives the 4 gauges."""
     global _summary, _last_error
     if not GITHUB_PAT or not GITHUB_USER:
@@ -213,7 +217,7 @@ async def fetch_summary():
             resp.close()
 
 
-async def fetch_history():
+def fetch_history():
     """Daily usage rows for the current month -> drives the charts."""
     global _history_dates, _history_daily_amt, _history_daily_qty
     global _history_cum_amt, _history_cum_qty, _last_error
@@ -278,32 +282,66 @@ async def fetch_history():
             resp.close()
 
 
-async def _yield_and_check_exit():
-    """Give the event loop a slice between blocking HTTP calls so a pending ESC
-    press (which the single-threaded run loop can't process *during* a blocking
-    requests.get()) gets a chance to land, then report whether this fetch
-    should bail instead of firing another blocking call.
-    """
-    if asyncio:
-        try:
-            await asyncio.sleep_ms(0)
-        except Exception:
-            pass
+def _should_bail():
+    """True once the user has left the app, so the worker stops making more calls."""
     if _app_mgr is not None:
         # app_mgr.state: 2 == active/foreground; anything else means the user
-        # already navigated away (or is mid-exit), so stop making more calls.
+        # already navigated away (or is mid-exit).
         return getattr(_app_mgr, "state", 2) != 2
     return False
 
 
-async def fetch_all():
+def fetch_all():
     global _last_error
     _last_error = None
-    ok1 = await fetch_summary()
-    if await _yield_and_check_exit():
+    ok1 = fetch_summary()
+    if _should_bail():
         return False
-    ok2 = await fetch_history()
+    ok2 = fetch_history()
     return ok1 and ok2
+
+
+def _start_worker(fn):
+    """Run blocking network code on a thread so the UI loop (encoder, ESC / exit
+    button) never waits on a socket. The worker must not touch LVGL; it flags
+    _fetch_done for the UI loop instead. Falls back to running inline if a thread
+    can't be started."""
+    global _worker_busy
+    if _worker_busy:
+        return
+    _worker_busy = True
+
+    def _run():
+        global _worker_busy
+        try:
+            fn()
+        except Exception as e:
+            print(f"worker error: {e}")
+        finally:
+            _worker_busy = False
+
+    try:
+        try:
+            _thread.stack_size(24 * 1024)  # TLS handshakes need a big stack
+        except Exception:
+            pass
+        _thread.start_new_thread(_run, ())
+    except Exception as e:
+        print(f"worker start failed ({e}); fetching inline")
+        _run()
+
+
+def _fetch_worker():
+    global _fetch_ok, _fetch_done
+    _fetch_ok = fetch_all()
+    _fetch_done = True
+
+
+def _request_fetch():
+    global _last_fetch_time
+    _last_fetch_time = utime.time()
+    _set_dot('c_orange')  # stays lit for the whole request now that nothing blocks the repaint
+    _start_worker(_fetch_worker)
 
 
 # --- Billing-period progress (used on the reset/countdown page) -------------
@@ -423,19 +461,6 @@ def _set_dot(color_key, visible=True):
             _ui['busy_dot'].add_flag(lv.obj.FLAG.HIDDEN)
     except Exception:
         pass
-
-
-async def _yield_for_paint():
-    """requests.get() below is a blocking call, not a real awaited one, so nothing
-    repaints while it runs. Yield here first so the LVGL redraw task (if it shares
-    this event loop) gets a chance to actually paint the busy dot before we block -
-    otherwise the color change and the block can land between the same two frames
-    and never visibly render. Same gotcha/fix as the ntfy app's mode_dot."""
-    if asyncio:
-        try:
-            await asyncio.sleep_ms(150)
-        except Exception:
-            pass
 
 
 # --- Styles -------------------------------------------------
@@ -875,7 +900,7 @@ async def on_boot(apm):
 
 
 async def on_start():
-    global _scr, _current_page, _last_fetch_time
+    global _scr, _current_page
 
     if _app_mgr:
         _load_settings(_app_mgr.config())
@@ -899,15 +924,11 @@ async def on_start():
     _current_page = 0
     show_current_page()
 
-    global _dot_hide_at
-    _set_dot('c_orange')
-    await _yield_for_paint()
-    ok = await fetch_all()
-    _last_fetch_time = utime.time()  # avoid an immediate duplicate fetch on the next foreground tick
-    _set_dot('c_green' if ok else 'c_red')
-    _dot_hide_at = utime.time() + 1.5
-    _update_all_pages()
-    _set_page_visible(_current_page)
+    # Fetch on a worker thread; the foreground tick applies the result when it lands,
+    # so entering (and leaving) the app never waits on the network.
+    global _fetch_done
+    _fetch_done = False
+    _request_fetch()
 
 
 async def on_stop():
@@ -924,23 +945,24 @@ async def on_stop():
 
 
 async def on_running_foreground():
-    global _last_fetch_time, _dot_hide_at
+    global _dot_hide_at, _fetch_done
 
     now = utime.time()
+
+    if _fetch_done:
+        _fetch_done = False
+        _set_dot('c_green' if _fetch_ok else 'c_red')
+        _dot_hide_at = utime.time() + 1.5
+        _update_all_pages()
+        _set_page_visible(_current_page)
 
     if _dot_hide_at > 0 and now >= _dot_hide_at:
         _dot_hide_at = -999
         _set_dot('c_gray', visible=False)
 
     poll_seconds = max(60, POLL_MINUTES * 60)
-    if now - _last_fetch_time >= poll_seconds:
-        _last_fetch_time = now
-        _set_dot('c_orange')
-        await _yield_for_paint()
-        ok = await fetch_all()
-        _set_dot('c_green' if ok else 'c_red')
-        _dot_hide_at = utime.time() + 1.5
-        _update_all_pages()
+    if now - _last_fetch_time >= poll_seconds and not _worker_busy:
+        _request_fetch()
     elif _current_page == 2:
         # Progress page: keep ticking every foreground frame without re-fetching
         _update_ui_for_current_page()

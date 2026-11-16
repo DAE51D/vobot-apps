@@ -391,3 +391,9 @@ Get-CimInstance -ClassName Win32_SerialPort | Select-Object Name, DeviceID, Desc
 
 # Restart device (via serial terminal, 115200 baud): press Ctrl+D in REPL
 ```
+
+## Implementation notes (proxmox 1.0.11, 2026-11-15)
+
+- **Fetching:** `fetch_proxmox_data()` is a plain function run on a worker thread (`_start_worker(_fetch_worker)`); it updates `_metrics` and sets `_ui_dirty`, and the foreground tick redraws. It must not call LVGL. Between its four requests it checks `_should_bail()` (app no longer active) instead of awaiting.
+- **Timeouts:** status 8 s, rrddata/qemu/lxc 12 s. A loaded Proxmox host (load avg 10+) takes 1-4 s per HTTPS call (`/lxc` ~2-3 s server-side), so tighter values produced `[Errno 116]` and left the VM/LXC counts and Dn/Up at 0. Each request logs `pve <stage>: HTTP 200 in N ms`.
+- After 3 consecutive failures the poll interval backs off to 30 s until a request succeeds.

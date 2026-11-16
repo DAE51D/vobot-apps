@@ -8,12 +8,13 @@ import urequests as requests
 import ujson
 import utime
 import clocktime
+import _thread
 try:
     import uasyncio as asyncio
 except Exception:
     asyncio = None
 
-VERSION = "1.2.0"
+VERSION = "1.2.2"
 __version__ = VERSION  # Expose version for web UI
 GIT_COMMIT = "unknown"  # stamped at deploy time from `git rev-parse --short HEAD`
 NAME = "ntfy"
@@ -37,7 +38,7 @@ FOOTER_Y = SCR_HEIGHT - FOOTER_H - 5  # -5: the footer band was getting clipped 
 CONTENT_Y = BANNER_H + 8
 CONTENT_BOTTOM = FOOTER_Y - 2
 PAGER_MAX = 8  # beyond this many messages, rely on the x/y counter instead of dots
-COUNTER_W = 46  # fixed right-aligned footer slot for "x/y" (up to "50/50")
+COUNTER_W = 60  # fixed right-aligned footer slot for "x/y" (up to "50/50"); 46 wrapped "10/14" onto a hidden second line
 FOOTER_RIGHT_INSET = 10 + COUNTER_W + 4  # pager sits just left of the counter slot
 FOOTER_TEXT_NUDGE = 5  # dots/pager/mode-dot sit slightly high vs. the footer text baseline
 SCROLL_STEP = 40  # px per encoder click while scrolling a long message
@@ -99,9 +100,12 @@ last_time_seen = 0
 # Self-healing: recover from stale connections after the ntfy server restarts
 # (e.g. weekly LXC backup). Mirrors the "toggle WiFi off/on" fix needed on Android.
 consecutive_failures = 0
+_worker_busy = False  # a fetch thread is running
+_fetch_done = False   # worker finished; _fetch_result is waiting for the UI loop
+_fetch_result = None
 WIFI_BOUNCE_THRESHOLD = 3   # consecutive failed fetches before bouncing WiFi
 WIFI_BOUNCE_COOLDOWN = 120  # seconds to wait before allowing another bounce
-WIFI_RECOVERY = True        # setting: allow the bounce at all
+WIFI_RECOVERY = False       # setting (opt-in): allow the bounce at all
 ever_connected = False      # only bounce once the server has answered at least once, so a
                             # not-yet-configured server never knocks the whole Dock offline
 last_bounce_time = -999
@@ -554,6 +558,10 @@ async def on_start():
         counter_label.set_pos(SCR_WIDTH - 10 - COUNTER_W, FOOTER_Y + 4)
         counter_label.set_width(COUNTER_W)
         try:
+            counter_label.set_long_mode(lv.label.LONG.CLIP)  # never wrap: a wrapped digit just vanishes below the footer
+        except Exception:
+            pass
+        try:
             counter_label.set_style_text_align(lv.TEXT_ALIGN.RIGHT, lv.PART.MAIN)
         except Exception:
             pass
@@ -606,11 +614,137 @@ async def wifi_bounce():
         print(f"ntfy: WiFi bounce failed: {e}")
 
 
+def _start_worker(fn, *args):
+    """Run blocking network code on a thread so the UI loop (encoder, ESC / exit
+    button) never waits on a socket. The worker must not touch LVGL or the message
+    cache; it hands its result to the UI loop through module globals. Falls back to
+    running inline if a thread can't be started."""
+    global _worker_busy
+    if _worker_busy:
+        return
+    _worker_busy = True
+
+    def _run():
+        global _worker_busy
+        try:
+            fn(*args)
+        except Exception as e:
+            print(f"worker error: {e}")
+        finally:
+            _worker_busy = False
+
+    try:
+        try:
+            _thread.stack_size(20 * 1024)
+        except Exception:
+            pass
+        _thread.start_new_thread(_run, ())
+    except Exception as e:
+        print(f"worker start failed ({e}); fetching inline")
+        _run()
+
+
+def _fetch_worker(url, incremental):
+    """Worker thread: GET + decode + JSON-parse the response into a list of messages."""
+    global _fetch_result, _fetch_done
+    result = {'incremental': incremental, 'ok': False, 'status': None, 'messages': [], 'error': None}
+    response = None
+    try:
+        _t0 = utime.ticks_ms()
+        response = requests.get(url, timeout=5)
+        result['status'] = response.status_code
+        print("ntfy GET: HTTP %s in %d ms" % (response.status_code, utime.ticks_diff(utime.ticks_ms(), _t0)))
+        if response.status_code == 200:
+            _t1 = utime.ticks_ms()
+            data = response.content
+            print("ntfy body: %d bytes in %d ms" % (len(data), utime.ticks_diff(utime.ticks_ms(), _t1)))
+            if data:
+                for line in data.decode('utf-8').strip().split('\n'):
+                    if not line:
+                        continue
+                    try:
+                        result['messages'].append(ujson.loads(line))
+                    except Exception as parse_err:
+                        print(f"Parse error: {parse_err}")
+            result['ok'] = True
+    except Exception as e:
+        result['error'] = str(e)
+        print(f"Fetch failed: {e}")
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+    _fetch_result = result
+    _fetch_done = True
+
+
+async def _apply_fetch(result, now):
+    """UI loop: fold a finished fetch into the cache and the display."""
+    global messages, current_index, new_badge_time, last_time_seen
+    global consecutive_failures, last_bounce_time, scroll_mode, ever_connected
+
+    set_mode_dot(busy=False)
+    incremental = result['incremental']
+    print(f"Status: {result['status']}")
+
+    if result['ok']:
+        consecutive_failures = 0
+        ever_connected = True
+        new_messages = result['messages']
+        if new_messages:
+            previous_latest_time = messages[0].get('time', 0) if messages else 0
+
+            if incremental:
+                # Merge: new messages at front + keep old cached messages,
+                # deduplicated by id so replays of the last message don't double up.
+                new_messages.reverse()  # Newest first
+                existing_ids = {msg.get('id') for msg in messages if msg.get('id')}
+                unique_new = []
+                for msg in new_messages:
+                    msg_id = msg.get('id')
+                    if not msg_id or msg_id not in existing_ids:
+                        unique_new.append(msg)
+                        if msg_id:
+                            existing_ids.add(msg_id)
+                messages = (unique_new + messages)[:MAX_MESSAGES]
+            else:
+                # First fetch: take the latest MAX_MESSAGES from the server response
+                # (new_messages is oldest-first; slice the tail, then reverse to newest-first)
+                messages = new_messages[-MAX_MESSAGES:]
+                messages.reverse()  # Newest first
+
+            if messages:
+                last_time_seen = messages[0].get('time', last_time_seen) or last_time_seen
+
+            latest_time = messages[0].get('time', 0) if messages else 0
+            if latest_time and latest_time > previous_latest_time:
+                current_index = 0
+                scroll_mode = False  # a fresh message always starts at the top, browse mode
+                new_badge_time = now
+            else:
+                new_badge_time = 0
+
+            print(f"Loaded {len(messages)} messages")
+            update_display()
+        elif not incremental:
+            messages = []
+            update_display()
+    else:
+        consecutive_failures += 1
+        update_display()
+
+    print(f"ntfy: consecutive_failures={consecutive_failures}")
+    if (WIFI_RECOVERY and ever_connected
+            and consecutive_failures >= WIFI_BOUNCE_THRESHOLD
+            and (now - last_bounce_time) >= WIFI_BOUNCE_COOLDOWN):
+        await wifi_bounce()
+
+
 async def on_running_foreground():
     """Called every ~200ms - fetch messages here, not on startup"""
-    global last_fetch_time, messages, current_index, new_badge_time, last_time_seen
-    global consecutive_failures, last_bounce_time, scroll_mode, ever_connected
-    global footer_state, footer_alt_time
+    global last_fetch_time, new_badge_time, footer_state, footer_alt_time, _fetch_done
 
     now = utime.time()
 
@@ -622,8 +756,12 @@ async def on_running_foreground():
         footer_state = (footer_state + 1) % 2
         refresh_footer_label()
 
-    # Throttled polling/long-poll timing
-    if now - last_fetch_time < fetch_interval:
+    if _fetch_done:
+        _fetch_done = False
+        await _apply_fetch(_fetch_result, now)
+
+    # Throttled polling/long-poll timing; one fetch in flight at a time
+    if now - last_fetch_time < fetch_interval or _worker_busy:
         # Auto-hide the unread dot after its timeout so it doesn't linger forever
         if new_badge_time and (now - new_badge_time) >= NEW_BADGE_TIMEOUT:
             new_badge_time = 0
@@ -633,120 +771,17 @@ async def on_running_foreground():
     last_fetch_time = now
     print(f"Fetching messages at {now}...")
 
-    try:
-        base_server = NTFY_SERVER.rstrip("/") or NTFY_SERVER
-        path = f"{base_server}/{NTFY_TOPIC}/json"
-
-        # Only the first fetch asks for the 24h backlog; after that both modes ask
-        # for what is newer than the last message seen, so a busy topic isn't
-        # re-downloaded (and held in RAM) on every poll.
-        incremental = bool(last_time_seen) and bool(messages)
-        url = f"{path}?poll=1&since={last_time_seen if incremental else '24h'}"
-        print("Mode: Long-poll (subscription)" if CONNECTION_MODE == "long-poll" else "Mode: Polling")
-        print(f"GET {url}")
-        set_mode_dot(busy=True)
-        if asyncio:
-            try:
-                # requests.get() below is a blocking call, not a real awaited one, so
-                # nothing repaints while it runs. Yield here first so the LVGL redraw
-                # task (if it shares this event loop) gets a chance to actually paint
-                # the yellow dot before we block - otherwise busy=True/False can both
-                # apply between two frames and never visibly render.
-                await asyncio.sleep_ms(150)
-            except Exception:
-                pass
-        try:
-            response = requests.get(url, timeout=5)
-        finally:
-            set_mode_dot(busy=False)
-        print(f"Status: {response.status_code}")
-
-        if response.status_code == 200:
-            consecutive_failures = 0
-            ever_connected = True
-            print("Got 200, reading...")
-
-            try:
-                data = response.content
-                print(f"Read {len(data)} bytes")
-
-                if data:
-                    text = data.decode('utf-8')
-                    lines = [ln for ln in text.strip().split('\n') if ln]
-
-                    if lines:
-                        new_messages = []
-                        for line in lines:
-                            try:
-                                msg = ujson.loads(line)
-                                new_messages.append(msg)
-                            except Exception as parse_err:
-                                print(f"Parse error: {parse_err}")
-                                continue
-
-                        previous_latest_time = messages[0].get('time', 0) if messages else 0
-
-                        if incremental:
-                            # Merge: new messages at front + keep old cached messages,
-                            # deduplicated by id so replays of the last message don't double up.
-                            new_messages.reverse()  # Newest first
-                            existing_ids = {msg.get('id') for msg in messages if msg.get('id')}
-                            unique_new = []
-                            for msg in new_messages:
-                                msg_id = msg.get('id')
-                                if not msg_id or msg_id not in existing_ids:
-                                    unique_new.append(msg)
-                                    if msg_id:
-                                        existing_ids.add(msg_id)
-                            messages = unique_new + messages
-                            messages = messages[:MAX_MESSAGES]
-                        else:
-                            # First fetch: take the latest MAX_MESSAGES from the server response
-                            # (new_messages is oldest-first; slice the tail, then reverse to newest-first)
-                            messages = new_messages[-MAX_MESSAGES:]
-                            messages.reverse()  # Newest first
-
-                        if messages:
-                            last_time_seen = messages[0].get('time', last_time_seen) or last_time_seen
-
-                        latest_time = messages[0].get('time', 0) if messages else 0
-                        if latest_time and latest_time > previous_latest_time:
-                            current_index = 0
-                            scroll_mode = False  # a fresh message always starts at the top, browse mode
-                            new_badge_time = now
-                        else:
-                            new_badge_time = 0
-
-                        print(f"Loaded {len(messages)} messages")
-                        update_display()
-                    elif not incremental:
-                        messages = []
-                        update_display()
-                elif not incremental:
-                    messages = []
-                    update_display()
-
-            except Exception as read_err:
-                print(f"Read error: {read_err}")
-                consecutive_failures += 1
-                update_display()
-        else:
-            print(f"HTTP {response.status_code}")
-            consecutive_failures += 1
-            update_display()
-
-        response.close()
-
-    except Exception as e:
-        print(f"Fetch failed: {e}")
-        consecutive_failures += 1
-        update_display()
-
-    print(f"ntfy: consecutive_failures={consecutive_failures}")
-    if (WIFI_RECOVERY and ever_connected
-            and consecutive_failures >= WIFI_BOUNCE_THRESHOLD
-            and (now - last_bounce_time) >= WIFI_BOUNCE_COOLDOWN):
-        await wifi_bounce()
+    base_server = NTFY_SERVER.rstrip("/") or NTFY_SERVER
+    path = f"{base_server}/{NTFY_TOPIC}/json"
+    # Only the first fetch asks for the 24h backlog; after that both modes ask
+    # for what is newer than the last message seen, so a busy topic isn't
+    # re-downloaded (and held in RAM) on every poll.
+    incremental = bool(last_time_seen) and bool(messages)
+    url = f"{path}?poll=1&since={last_time_seen if incremental else '24h'}"
+    print("Mode: Long-poll (subscription)" if CONNECTION_MODE == "long-poll" else "Mode: Polling")
+    print(f"GET {url}")
+    set_mode_dot(busy=True)  # stays lit for the whole request now that nothing blocks the repaint
+    _start_worker(_fetch_worker, url, incremental)
 
 
 async def on_stop():
@@ -806,7 +841,7 @@ def get_settings_json():
             },
             {
                 "type": "switch",
-                "default": True,
+                "default": False,
                 "caption": "Wi-Fi Recovery",
                 "name": "wifi_recovery",
                 "tip": "After 3 failed fetches (and only once the server has answered before), toggle the Dock's Wi-Fi off/on to clear a stale connection. This briefly takes the whole Dock offline; turn off if your server is often unreachable."

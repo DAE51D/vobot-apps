@@ -53,6 +53,7 @@ Configure via the web interface at http://192.168.1.32/apps/ntfy:
 - **Fetch Interval:** Polling frequency in seconds (2-120, default 10)
 - **Max Cached Messages:** Number of messages to store (1-50, default 50)
 - **Connection Mode:** Polling or Long-poll (SSE removed)
+- **Wi-Fi Recovery:** off by default. When on, after 3 failed fetches (and only once the server has answered at least once) the Dock toggles its Wi-Fi off/on to clear a stale connection after an ntfy server restart. This briefly takes the whole Dock offline, so only enable it if you need it.
 
 💡 **Good to know:** if your ntfy server is set up for HTTPS with a self-signed cert, you can just use the `https://` URL directly — no extra config needed. The Vobot's `urequests` doesn't validate TLS certificates at all (no chain check, no hostname check — confirmed by hitting `self-signed.badssl.com` and getting a clean `200`), so self-signed HTTPS already works out of the box.
 

@@ -129,3 +129,7 @@ Aggregate the daily usage rows client-side into two small parallel arrays (daily
 - GitHub REST API Billing Usage: https://docs.github.com/en/rest/billing/usage
 - LVGL 9 Chart widget docs: https://lvgl.io/docs/open/widgets/chart
 - Vobot Mini Dock developer reference: https://dock.myvobot.com/developer/reference/
+
+## Implementation notes (copilot 1.0.4, 2026-11-15)
+
+- The summary and history requests run on a worker thread (`_start_worker(_fetch_worker)`); the foreground tick applies the result (`_fetch_done`/`_fetch_ok`), recolors the busy dot and redraws every page. The worker never touches LVGL. ENTER forces a re-fetch on the next tick.

@@ -2,11 +2,12 @@ import lvgl as lv
 import peripherals
 import urequests as requests
 import utime
+import _thread
 
 # Note the case-sensitivity of this {NAME} when constructing the f'A:apps/{NAME}/resources/
 # https://dock.myvobot.com/developer/getting_started/#important-resource-file-path-configuration
 NAME = "nvtop"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 __version__ = VERSION
 GIT_COMMIT = "unknown"  # stamped at deploy time from `git rev-parse --short HEAD`
 ICON = "A:apps/nvtop/resources/icon.png"
@@ -41,6 +42,9 @@ _current_page = 0  # 0=gauges, 1=history chart, 2=details, 3=processes
 _process_scroll_mode = False  # ENTER on page 3 toggles: encoder scrolls the arg list instead of paging apps
 _ui = None  # Cached LVGL widget references for fast updates/page switches
 _styles = None  # Cached LVGL styles to avoid recreating (and GC issues)
+_worker_busy = False  # a fetch thread is running
+_fetch_done = False  # worker finished; _fetch_data is waiting for the UI loop
+_fetch_data = None
 _fetch_ok = False  # result of the most recent single poll (not debounced)
 _consec_fail = 0  # consecutive failed polls in a row
 _show_offline = False  # debounced flag that actually drives the OFFLINE indicator
@@ -218,27 +222,73 @@ def _clear_telemetry():
     _metrics['processes'] = []
 
 
-async def fetch_gpu_data():
-    """Fetch the minimal GPU sample from the configured nvstats-service."""
-    global _metrics, _hist_util, _hist_mem, _hist_temp, _hist_power, _hist_cpu, _hist_npu
-    global _chart_prev, _chart_anim_progress
+def _start_worker(fn):
+    """Run blocking network code on a thread so the UI loop (encoder, ESC / exit
+    button) never waits on a socket. The worker must not touch LVGL or _metrics;
+    it hands its result to the UI loop through module globals. Falls back to running
+    inline if a thread can't be started."""
+    global _worker_busy
+    if _worker_busy:
+        return
+    _worker_busy = True
 
+    def _run():
+        global _worker_busy
+        try:
+            fn()
+        except Exception as e:
+            print(f"worker error: {e}")
+        finally:
+            _worker_busy = False
+
+    try:
+        try:
+            _thread.stack_size(20 * 1024)  # TLS/JSON need more than the default
+        except Exception:
+            pass
+        _thread.start_new_thread(_run, ())
+    except Exception as e:
+        print(f"worker start failed ({e}); fetching inline")
+        _run()
+
+
+def _fetch_worker():
+    """Worker thread: the blocking GET + JSON decode only."""
+    global _fetch_data, _fetch_done
     headers = {
         "Accept": "application/json",
         "Connection": "close",  # Helps avoid socket/resource leaks on MicroPython
     }
-    url = f"{SERVER}{API_PATH}"
     resp = None
+    data = None
     try:
-        # Shorter than POLL_INTERVAL's old 10s/2s mismatch: urequests blocks the whole
-        # single-threaded event loop while waiting, so a long timeout here directly
-        # freezes the entire device UI on every slow/failed request.
-        resp = requests.get(url, headers=headers, timeout=5)
-        if resp.status_code != 200:
-            _mark_fetch_result(False)
-            return False
+        resp = requests.get(f"{SERVER}{API_PATH}", headers=headers, timeout=5)
+        if resp.status_code == 200:
+            data = resp.json()
+    except Exception as e:
+        print(f"Fetch error: {e}")
+    finally:
+        if resp is not None:
+            resp.close()
+    _fetch_data = data
+    _fetch_done = True
 
-        data = resp.json()
+
+def _request_fetch():
+    global _last_fetch_time
+    _last_fetch_time = utime.time()
+    _start_worker(_fetch_worker)
+
+
+def apply_fetch_result(data):
+    """UI loop: fold one fetched sample (or None for a failed poll) into the metrics."""
+    global _metrics, _hist_util, _hist_mem, _hist_temp, _hist_power, _hist_cpu, _hist_npu
+    global _chart_prev, _chart_anim_progress
+
+    if not data:
+        _mark_fetch_result(False)
+        return False
+    try:
         _metrics['daemon_commit'] = str(data.get('git_commit') or '?')
         _metrics['daemon_version'] = str(data.get('version') or '?')
         g = data.get('gpu') or {}
@@ -337,12 +387,9 @@ async def fetch_gpu_data():
         _mark_fetch_result(True)
         return True
     except Exception as e:
-        print(f"Fetch error: {e}")
+        print(f"Parse error: {e}")
         _mark_fetch_result(False)
         return False
-    finally:
-        if resp is not None:
-            resp.close()
 
 
 def _set_process_scroll_mode(active):
@@ -945,7 +992,7 @@ async def on_boot(apm):
 
 async def on_start():
     """App lifecycle: Called when user enters app"""
-    global _scr, _current_page, _last_page_cycle_time, _last_fetch_time, _process_scroll_mode
+    global _scr, _current_page, _last_page_cycle_time, _process_scroll_mode, _fetch_done
 
     # Reload settings every time app starts (in case user changed them via web UI)
     _load_settings()
@@ -984,10 +1031,10 @@ async def on_start():
     _last_page_cycle_time = utime.time()
     show_current_page()
 
-    # Fetch initial data so the UI isn't empty on entry
-    await fetch_gpu_data()
-    _last_fetch_time = utime.time()  # avoid an immediate duplicate fetch on the next foreground tick
-    show_current_page()
+    # Fetch initial data on a worker thread; the foreground tick applies it when it
+    # lands, so entering the app (and leaving it again) never waits on the network.
+    _fetch_done = False
+    _request_fetch()
 
 
 async def on_stop():
@@ -1006,14 +1053,17 @@ async def on_stop():
 
 async def on_running_foreground():
     """App lifecycle: Called repeatedly when app is active (~200ms)"""
-    global _last_fetch_time, _last_page_cycle_time, _current_page, _chart_anim_progress
+    global _last_page_cycle_time, _current_page, _chart_anim_progress, _fetch_done
 
     now = utime.time()
 
-    if now - _last_fetch_time >= POLL_INTERVAL:
-        _last_fetch_time = now
-        await fetch_gpu_data()
+    if _fetch_done:
+        _fetch_done = False
+        apply_fetch_result(_fetch_data)
         _update_ui_for_current_page()
+
+    if now - _last_fetch_time >= POLL_INTERVAL and not _worker_busy:
+        _request_fetch()
 
     if _current_page == 1 and _ui is not None and _chart_anim_progress < 1.0:
         _chart_anim_progress = min(1.0, _chart_anim_progress + 1.0 / CHART_ANIM_STEPS)
