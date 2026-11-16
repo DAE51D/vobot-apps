@@ -7,7 +7,7 @@ import _thread
 # Note the case-sensitivity of this {NAME} when constructing the f'A:apps/{NAME}/resources/
 # https://dock.myvobot.com/developer/getting_started/#important-resource-file-path-configuration
 NAME = "nvtop"
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 __version__ = VERSION
 GIT_COMMIT = "unknown"  # stamped at deploy time from `git rev-parse --short HEAD`
 ICON = "A:apps/nvtop/resources/icon.png"
@@ -20,7 +20,8 @@ _HIST_SLOT_W = (_SCR_WIDTH - 12) // 6  # legend slots: GPU GTT TMP PWR CPU, plus
 SERVER = "http://proxmox.home.lan:8039"  # nvstats-service HTTP API (https://github.com/DAE51D/nvstats-service)
 API_PATH = "/api/v1/sample"  # minimal view; the GPU is chosen by the service (NVSTATS_GPU_INDEX)
 POLL_INTERVAL = 5  # seconds between fetches
-PAGE_CYCLE_SECONDS = 5  # seconds between auto page cycles
+PAGE_CYCLE_SECONDS = 5  # seconds the gauges page stays up in the auto-cycle
+GRAPH_CYCLE_SECONDS = 15  # seconds the history graph stays up (longer: a line needs time to read; same 15 s / 5 s split as turzx-nvtop)
 AUTO_CYCLE = True
 
 HISTORY_POINTS = 30  # ~150s of history at the default 5s poll interval
@@ -121,10 +122,18 @@ def get_settings_json():
             {
                 "type": "input",
                 "default": "5",
-                "caption": "Page Cycle (seconds)",
+                "caption": "Gauges Page Time (seconds)",
                 "name": "page_cycle_seconds",
                 "attributes": {"maxLength": 3, "placeholder": "5"},
-                "tip": "How often to auto-advance between pages (2-60 seconds)"
+                "tip": "How long the gauges page stays up before auto-advancing (2-60 seconds)"
+            },
+            {
+                "type": "input",
+                "default": "15",
+                "caption": "Graph Page Time (seconds)",
+                "name": "graph_cycle_seconds",
+                "attributes": {"maxLength": 3, "placeholder": "15"},
+                "tip": "How long the history graph stays up before auto-advancing (2-60 seconds)"
             },
             {
                 "type": "switch",
@@ -139,7 +148,7 @@ def get_settings_json():
 
 def _load_settings():
     """Read settings from app_mgr.config() into module globals."""
-    global SERVER, POLL_INTERVAL, PAGE_CYCLE_SECONDS, AUTO_CYCLE
+    global SERVER, POLL_INTERVAL, PAGE_CYCLE_SECONDS, GRAPH_CYCLE_SECONDS, AUTO_CYCLE
 
     if not _app_mgr:
         return
@@ -168,6 +177,15 @@ def _load_settings():
                 PAGE_CYCLE_SECONDS = cycle
         except ValueError:
             print(f"Invalid page_cycle_seconds: {cycle}")
+
+    graph = cfg.get("graph_cycle_seconds")
+    if graph:
+        try:
+            graph = int(graph)
+            if 2 <= graph <= 60:
+                GRAPH_CYCLE_SECONDS = graph
+        except ValueError:
+            print(f"Invalid graph_cycle_seconds: {graph}")
 
     auto = cfg.get("auto_cycle")
     if isinstance(auto, bool):
@@ -1073,7 +1091,7 @@ async def on_running_foreground():
         # Keep deferring the auto-cycle deadline while actively reading a long
         # arg list, otherwise it yanks you back to page 0 mid-scroll.
         _last_page_cycle_time = now
-    elif AUTO_CYCLE and now - _last_page_cycle_time >= PAGE_CYCLE_SECONDS:
+    elif AUTO_CYCLE and now - _last_page_cycle_time >= (GRAPH_CYCLE_SECONDS if _current_page == 1 else PAGE_CYCLE_SECONDS):
         _last_page_cycle_time = now
         if _current_page >= AUTO_CYCLE_PAGES:
             _current_page = 0

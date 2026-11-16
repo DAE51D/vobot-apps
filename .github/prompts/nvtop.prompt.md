@@ -92,7 +92,8 @@ A 4-page app (scroll wheel cycles pages manually; Gauges/History also auto-cycle
 Per `get_settings_json()` convention (no `setup.html`, no manifest `settings:` YAML — see main platform guide):
 - `server` (input, default `http://proxmox.home.lan:8039`) — base URL of the nvstats-service instance; no credentials field, this is non-secret telemetry. (No GPU-index setting: the service chooses the GPU.)
 - `poll_interval` (input, default `"5"`, seconds) — how often to `GET /api/v1/sample`
-- `page_cycle_seconds` (input, default `"5"`) — auto-cycle interval between the 3 pages
+- `page_cycle_seconds` (input, default `"5"`) — how long the Gauges page stays up in the auto-cycle
+- `graph_cycle_seconds` (input, default `"15"`) — how long the History graph stays up (same 15 s graph / 5 s gauges split as turzx-nvtop)
 - `auto_cycle` (switch, default `true`) — allow disabling auto-cycle for users who just want to leave it on one page
 
 ## Device-Side Fetch Pattern
