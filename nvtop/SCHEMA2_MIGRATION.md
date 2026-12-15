@@ -147,7 +147,7 @@ and daemon agree on schema.
 ## Verifying against the live daemon (added 2026-12-15)
 
 ```
-curl -s http://evo-x2.home.lan:8039/api/v1/sample | python3 -m json.tool | head -60
+curl -s http://<daemon-host>:8039/api/v1/sample | python3 -m json.tool | head -60
 ```
 
 Top-level keys of the minimal sample: `schema, host, seq, ts, version, git_commit, gpu, npu, sys, tasks`
