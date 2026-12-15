@@ -1,12 +1,13 @@
 # nvtop app: nvstats-service schema 2 migration guide
 
-> **Status (2026-12-14):** nvstats-service is at **v1.3.0 (schema 1)** on all deployed hosts
-> (EVO-X2, Proxmox, LXC 106). Schema 2 is designed and planned but **not implemented yet** — this
-> app keeps working until a schema-2 daemon is deployed. When that happens, this app's Processes
-> page breaks unless updated. This file is the exact change list; the design spec and full
-> implementation plan live in the `Code/docs` repo:
-> `docs/superpowers/specs/2026-12-14-nvstats-unified-task-cards-design.md` and
-> `docs/superpowers/plans/2026-12-14-nvstats-unified-task-cards.md`.
+> **Status (2026-12-15):** nvstats-service **2.0.0 (schema 2) is implemented and deployed** on all
+> hosts (EVO-X2, Proxmox, LXC 106; commit `e3b33e9` on branch `unified-task-cards`, not yet
+> tagged/merged while the owner live-tests). The three desktop clients (onvtop, knvtop, turzx) already
+> speak schema 2. **This app is the only remaining schema-1 consumer and its Processes page is
+> broken against a 2.0.0 daemon until updated** (it reads the removed `gpu_procs`). This file is the
+> exact change list, verified against a live minimal-view sample from EVO-X2 on 2026-12-15.
+> Design spec and plan: `Code/docs/superpowers/specs/2026-12-14-nvstats-unified-task-cards-design.md`
+> and `.../plans/2026-12-14-nvstats-unified-task-cards.md`.
 
 ## What changes on the wire
 
@@ -50,14 +51,24 @@ Notes that matter for this app:
   jwt, key, api, secret, credential, auth, passw` → `***`). If you ever do fetch the full view,
   secret-looking flag values arrive pre-masked; the app needs no redaction logic of its own.
 - `gpu.types` replaces the old flat `type` field: NPU detection becomes
-  `'npu' in (gpu.get('types') or [])`.
+  `'npu' in (gpu.get('types') or [])`. `types` can hold several values
+  (live: `["graphic", "compute"]`; flm cards carry `"npu"` even when the GPU scan reports the pid
+  under another type, as of `e3b33e9`).
 - `task.category` is `"llm"` or `"gpu"` — if you ever want to show or hide LLM tasks, filter on
-  it client-side. The daemon guarantees a stable order (LLM first by VRAM desc, then GPU procs by
-  VRAM desc), so the app's own sort can stay or go.
+  it client-side. **Ordering in the minimal view is NOT llm-first** (that is only the full view): the minimal
+  view returns at most **5** tasks (`MINIMAL_PROCS = 5` in the daemon), ranked by VRAM desc across
+  both categories, with up to 2 slots reserved for NPU tasks, which are **appended at the end**
+  (their `vram_kb` is often `null`). Live example order: llm 30 GB, gpu 216 MB, gpu 190 MB,
+  gpu 136 MB, llm(NPU, null vram). The daemon already did the trimming, so the app can drop its
+  own top-4 / NPU-slot logic and just render the list (budget for 5 rows, or slice to 4 and
+  accept losing the last).
 - `style.color` is a hex string or `null` (plain GPU task). Optional garnish for the dock; ignore
   if not wanted.
 - `task.title` is the daemon-resolved display string (labels baked in, e.g. `llama.cpp [m.gguf]`,
-  `Lemonade [lemond]`). Use it as the per-process label instead of composing `argv0`.
+  `Lemonade [lemond]`). Use it as the per-process label instead of composing `argv0`. **If the
+  task has an alias the title is just the alias** (e.g. live: `qwen4-35b-a3b-q4kxl-evox2`, no
+  `llama.cpp [...]` wrapper), and a plain GPU task's title is its process name. Titles are also
+  redacted by the daemon (a keyword in the model/alias masks it in the title too).
 
 ## Exact code changes in `apps/nvtop/__init__.py`
 
@@ -95,9 +106,9 @@ for p in data.get('tasks') or []:
 (`command`/flag lines dropped per the decision above — or kept if you switch that page to
 `?full=1` and read `process.argv`.)
 
-The existing top-4 sort + 1 reserved NPU slot logic (lines ~359-363) works as-is on the new
-fields; with the daemon's stable ordering you can also just take the first 4 and keep the NPU
-reservation.
+The existing top-4 sort + 1 reserved NPU slot logic (lines ~359-363) still works on the new
+fields, but is now redundant: the daemon sends at most 5 already-ranked tasks with NPU slots
+reserved. Note `vram_kb` can be `null` (NPU tasks), so keep the `or 0` guard.
 
 ### 2. Process block renderer (`_format_process_block`, ~line 855)
 
@@ -132,3 +143,23 @@ and daemon agree on schema.
 - Gauges / History / Details rendering — untouched (`gpu`, `npu`, `sys.cpu`, meta keys identical).
 - Offline view, scroll mode, encoder handling — untouched.
 - The app never read `llm`, so the removal of the LLM buckets costs it nothing.
+
+## Verifying against the live daemon (added 2026-12-15)
+
+```
+curl -s http://evo-x2.home.lan:8039/api/v1/sample | python3 -m json.tool | head -60
+```
+
+Top-level keys of the minimal sample: `schema, host, seq, ts, version, git_commit, gpu, npu, sys, tasks`
+(`sys` carries only `cpu`). Payload is about 2 KB with 5 tasks. Check `schema == 2` and
+`git_commit` (currently `e3b33e9`; the Details page shows both the app's and the daemon's commit).
+Redaction is complete in this view: no `argv`, `cmdline`, `flags` or identity fields are sent.
+
+## Windows-session checklist
+
+1. `git pull` this repo on the Windows PC.
+2. Apply sections 1-3 above to `apps/nvtop/__init__.py`; bump to 1.4.0.
+3. Point the dock at a 2.0.0 daemon (all three hosts are on it) and confirm the Processes page shows
+   the daemon `title` per row and the schema-gate notice appears if you point it at an old daemon.
+4. Open question for the owner: keep the minimal call (no flag lines), or accept the larger payload
+   of `?full=1` for the Processes page only. Minimal is recommended for RAM.
