@@ -5,12 +5,15 @@
 > nested card: `process` / `gpu` / `task` / `style`) that replaces both the old `llm` buckets and
 > `gpu_procs`. `ollama_models` moves to the top level. The sample `schema` bumps 1 → 2. This app
 > reads `gpu`, `npu`, and `gpu_procs[]` (`pid`, `name`, `vram_kb`, `cpu_pct`) from the **minimal**
-> view, so it will need updating when schema 2 lands. The redesign is tracked in
-> `nvstats-service` and the design doc lives at
-> `docs/superpowers/specs/2026-12-14-nvstats-unified-task-cards-design.md` in the `Code/docs`
-> repo. **This app is updated separately** (MicroPython toolchain on Windows), outside the
-> nvstats-service branch — do not expect the dock app to change in the nvstats-service release.
-> Until then this app keeps working against a schema-1 nvstats-service.
+> view, so it will need updating when schema 2 lands. **See [SCHEMA2_MIGRATION.md](./SCHEMA2_MIGRATION.md)
+> for the exact change list** (new `tasks` card shape, code diffs for `__init__.py`, the schema gate,
+> and the one real decision: the minimal view drops `cmdline`, so the Processes page's flag lines
+> need a product call). The design spec and implementation plan live in the `Code/docs` repo
+> (`docs/superpowers/specs/2026-12-14-nvstats-unified-task-cards-design.md` and
+> `docs/superpowers/plans/2026-12-14-nvstats-unified-task-cards.md`). **This app is updated
+> separately** (MicroPython toolchain on Windows), outside the nvstats-service branch — do not
+> expect the dock app to change in the nvstats-service release. Until then this app keeps working
+> against a schema-1 nvstats-service (all deployed hosts run v1.3.0 / schema 1 as of 2026-12-14).
 
 A MicroPython GPU monitor for the Vobot Mini Dock.
 
