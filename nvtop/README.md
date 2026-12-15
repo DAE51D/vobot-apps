@@ -1,5 +1,17 @@
 # nvtop App for Vobot Mini Dock
 
+> **NOTE (2026-12-14) — upcoming breaking change in nvstats-service (schema 2).**
+> nvstats-service is being redesigned so the daemon emits a single unified `tasks` array (each a
+> nested card: `process` / `gpu` / `task` / `style`) that replaces both the old `llm` buckets and
+> `gpu_procs`. `ollama_models` moves to the top level. The sample `schema` bumps 1 → 2. This app
+> reads `gpu`, `npu`, and `gpu_procs[]` (`pid`, `name`, `vram_kb`, `cpu_pct`) from the **minimal**
+> view, so it will need updating when schema 2 lands. The redesign is tracked in
+> `nvstats-service` and the design doc lives at
+> `docs/superpowers/specs/2026-12-14-nvstats-unified-task-cards-design.md` in the `Code/docs`
+> repo. **This app is updated separately** (MicroPython toolchain on Windows), outside the
+> nvstats-service branch — do not expect the dock app to change in the nvstats-service release.
+> Until then this app keeps working against a schema-1 nvstats-service.
+
 A MicroPython GPU monitor for the Vobot Mini Dock.
 
 ## Overview
