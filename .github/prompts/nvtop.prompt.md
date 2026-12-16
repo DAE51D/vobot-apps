@@ -27,7 +27,7 @@ The original open question was "do we need a small Linux service the Vobot reads
 - **Deployed 2026-11-02:** `proxmox.home.lan:8039` (NVIDIA RTX 5060 Ti, headless system unit running as `nobody`) and `evo-x2.home.lan:8039` (AMD Radeon 8060S APU, user unit). AMD APUs report no fan, PCIe link state, performance state, or power limit (all `null`), report GTT as memory so totals look huge (78 GB), and have no per-process GPU% for NVIDIA processes. The app treats every field as optional, so none of that needs special handling.
 - **Host-agnostic on purpose.** The service just calls whatever `nvidia-smi`/`amd-smi` resolves to locally, so it runs unmodified on bare metal, in an LXC/VM with GPU passthrough, or on another Linux box. Not every future user of this app will have a Proxmox+GPU host; the service has to run wherever *their* GPU lives.
 - **Out of scope for now:** macOS and Windows equivalents (different data sources, e.g. `powermetrics` on macOS, `nvidia-smi.exe`/WMI on Windows). Don't paint the on-device app or the JSON schema into a Linux-only corner if it's easy to avoid.
-- **Process table (2026-07-20, now from nvstats `gpu_procs`):** the service returns the top 5 GPU processes by VRAM with CPU% and the full command line (secret-looking option values masked). The app's Page 4 (Processes) renders the top 4, each as `argv0` / `GPU/CPU/PID` / one CLI flag+value per line, with its own encoder-scroll mode (ENTER toggles; see `_process_scroll_mode` in `__init__.py`).
+- **Process table (v2.0.0, 2026-12-15, from nvstats schema-2 `tasks[]`):** the minimal view returns at most 5 already-ranked task cards (VRAM desc, NPU tasks last; no argv/cmdline). The app's Page 4 (Processes) renders them in received order, each as the daemon's `task.title` / `GPU/CPU/PID`, with its own encoder-scroll mode (ENTER toggles; see `_process_scroll_mode` in `__init__.py`).
 
 ## Response shape (`GET http://proxmox.home.lan:8039/api/v1/sample`)
 
@@ -35,7 +35,7 @@ Minimal view (default; sized for the dock's RAM, ~1-3 KB). `?full=1` adds everyt
 
 ```json
 {
-  "schema": 1, "host": "proxmox", "seq": 4, "ts": 1793660158.2, "version": "0.2.0", "git_commit": "d6894d0",
+  "schema": 2, "host": "proxmox", "seq": 4, "ts": 1793660158.2, "version": "2.0.0", "git_commit": "e3b33e9",
   "gpu": {
     "index": 0, "name": "NVIDIA GeForce RTX 5060 Ti", "uuid": "GPU-...", "driver": "595.99.02", "backend": "nvidia",
     "util": 0, "mem_util": 39, "mem_used": 10410, "mem_total": 16311,
@@ -44,14 +44,14 @@ Minimal view (default; sized for the dock's RAM, ~1-3 KB). `?full=1` adds everyt
     "pcie_gen": 1, "pcie_gen_max": 3, "pcie_width": 8, "pcie_width_max": 16,
     "pstate": "P8", "throttle": "None"
   },
-  "gpu_procs": [
-    {"pid": 2012084, "name": "llama-server", "user": "1001", "vram_kb": 10641408, "gpu_pct": null, "cpu_pct": 0.0, "cmdline": "/opt/llama-bonsai/llama-server --port 8084 ..."}
+  "tasks": [
+    {"pid": 2012084, "process": {"name": "llama-server", "user": "1001", "cpu_pct": 0.0}, "gpu": {"pct": null, "vram_kb": 10641408, "types": ["compute"]}, "task": {"category": "llm", "title": "llama.cpp [model.gguf]"}, "style": {"color": "#4d9fff"}}
   ]
 }
 ```
 
 Notes for parsing on-device:
-- `gpu` is a single object (GPU 0 by default; the service picks the GPU via `NVSTATS_GPU_INDEX`, the dock has no GPU-index setting). `gpu_procs` is the top 5 by VRAM; `vram_kb` is KiB, `cmdline` is capped at 1024 chars and has secret-looking option values masked by the service.
+- `gpu` is a single object (GPU 0 by default; the service picks the GPU via `NVSTATS_GPU_INDEX`, the dock has no GPU-index setting). `tasks` is at most 5 cards ranked by the daemon; `gpu.vram_kb` is KiB (null for NPU tasks), `gpu.types` flags `npu`, and `task.title` is the daemon-resolved (and redacted) label. The app gates on `schema == 2`.
 - Any field can be `null` (e.g. `fan_pct`/`power_cap_w` on AMD APUs, `gpu_pct` for NVIDIA processes): treat every field as optional and default sensibly rather than erroring.
 - `throttle` is a human string (`"None"` when healthy, comma-joined reason names otherwise); it can be long, so truncate or scroll it.
 - AMD APUs report GTT as memory so totals look huge (e.g. 78 GB); that is expected.
@@ -71,7 +71,7 @@ A 4-page app (scroll wheel cycles pages manually; Gauges/History also auto-cycle
 
 **Page 2 — History chart**
 - Rolling line chart (`lv.chart`, LVGL 9.1 — see copilot app's stacked-chart notes for `TYPE.LINE` vs `TYPE.BAR` being per-chart not per-series) of five series, matching knvtop/onvtop/turzx-nvtop (the "Shared look" table in the nvstats-service README: same order, colors and scales): GPU % (#4d9fff), GTT = mem_used/mem_total % (#e8c33a), temp raw 0-100 (#b07fe8), power as % of `power_cap_w` or of 100 W (#3ddc84), host CPU % from `sys.cpu` (#ff8c42), over the last N samples. The memory series and gauge are labelled GTT everywhere.
-- NPU (v1.3.0): when the sample carries an `npu` object (nvstats-service 1.1.0+, AMD XDNA), a sixth pink line (#ec60a0, `npu.util`) and an "NPU" legend label are added the first time it is seen (`_ensure_npu_ui`); hosts without an NPU never get them. The Details page gets one NPU line (util @ clock, or `N/A (reason)` when `readable` is false) and NPU processes (`type: ["npu"]`) are tagged `NPU:` on the Processes page, with one of the four rows reserved for them. The Gauges page is unchanged (no free quadrant).
+- NPU (v1.3.0): when the sample carries an `npu` object (nvstats-service 1.1.0+, AMD XDNA), a sixth pink line (#ec60a0, `npu.util`) and an "NPU" legend label are added the first time it is seen (`_ensure_npu_ui`); hosts without an NPU never get them. The Details page gets one NPU line (util @ clock, or `N/A (reason)` when `readable` is false) and NPU tasks (`gpu.types` contains `npu`) are tagged `NPU:` on the Processes page (the daemon appends them last). The Gauges page is unchanged (no free quadrant).
 - Smoothing (v1.3.0): `lv.chart` can't place points by time like the canvas clients, so each new sample eases the whole line from the previous rows to the new ones over `CHART_ANIM_STEPS` foreground ticks (~1.2 s) instead of snapping, plus rounded line joins.
 - 30-sample rolling window, about 150s at the default 5s poll interval (keep the buffer small for the memory-constrained device)
 - Y axis 0–100 (every series is a percentage or a 0-100 value, so no dual-axis complexity)
@@ -83,8 +83,8 @@ A 4-page app (scroll wheel cycles pages manually; Gauges/History also auto-cycle
 - Performance state (`pstate`, e.g. `P8`) and `throttle` (scrolling label if non-"None")
 - nvstats version/commit + app version/commit, so you can tell what's actually running on both ends
 
-**Page 4 — Processes** (added 2026-07-20, now fed by `gpu_procs`)
-- Top processes by GPU memory (`_metrics['processes']`, currently top 4), each rendered as `argv0` / `GPU: x MiB  CPU: y%  PID: z` / one CLI flag+value per line, dashed rule between processes
+**Page 4 — Processes** (added 2026-07-20, now fed by `tasks[]`)
+- Daemon-ranked tasks (`_metrics['processes']`, up to 5), each rendered as `task.title` / `GPU: x MiB  CPU: y%  PID: z`, dashed rule between tasks. A non-schema-2 daemon shows "Update nvstats-service" here and on Details instead.
 - ENTER toggles a content-scroll mode: the encoder scrolls the (often long) argument list instead of paging apps; ENTER or ESC exits back to normal paging. Auto-cycle is suppressed while scroll mode is active (see `_process_scroll_mode` guard in `on_running_foreground`) so it can't yank you back to page 0 mid-read.
 
 ## Web Settings (config page)
@@ -107,6 +107,8 @@ The request runs on a worker thread (`_start_worker(_fetch_worker)`), not in `on
 - Install/redeploy from a checkout of that repo: `./install.sh --http --bind 0.0.0.0 --port 8039` (desktop host) or `sudo ./install.sh --system --port 8039` (headless). The installer stamps the build commit and removes the legacy `vobot-gpu-daemon`.
 
 ## Implementation status
+
+**v2.0.0 (2026-12-15) — BREAKING:** requires nvstats-service 2.0.0 (schema 2); parser reads `tasks[]` instead of `gpu_procs[]`, flag lines and client-side sort/NPU-slot logic removed, schema gate added. nvtop 1.3.2 is the last schema-1 build.
 
 **v1.3.1 (2026-11-15):** NPU support, GTT label, shared palette/order, eased history line (see Page 2); fetch moved to a worker thread so ESC is instant. Uploaded to the dock and boots cleanly; the new UI paths still need an on-device look (point Server at `http://evo-x2.home.lan:8039` for the NPU).
 

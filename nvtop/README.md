@@ -1,19 +1,13 @@
 # nvtop App for Vobot Mini Dock
 
-> **NOTE (2026-12-14) — upcoming breaking change in nvstats-service (schema 2).**
-> nvstats-service is being redesigned so the daemon emits a single unified `tasks` array (each a
-> nested card: `process` / `gpu` / `task` / `style`) that replaces both the old `llm` buckets and
-> `gpu_procs`. `ollama_models` moves to the top level. The sample `schema` bumps 1 → 2. This app
-> reads `gpu`, `npu`, and `gpu_procs[]` (`pid`, `name`, `vram_kb`, `cpu_pct`) from the **minimal**
-> view, so it will need updating when schema 2 lands. **See [SCHEMA2_MIGRATION.md](./SCHEMA2_MIGRATION.md)
-> for the exact change list** (new `tasks` card shape, code diffs for `__init__.py`, the schema gate,
-> and the one real decision: the minimal view drops `cmdline`, so the Processes page's flag lines
-> need a product call). The design spec and implementation plan live in the `Code/docs` repo
-> (`docs/superpowers/specs/2026-12-14-nvstats-unified-task-cards-design.md` and
-> `docs/superpowers/plans/2026-12-14-nvstats-unified-task-cards.md`). **This app is updated
-> separately** (MicroPython toolchain on Windows), outside the nvstats-service branch — do not
-> expect the dock app to change in the nvstats-service release. Until then this app keeps working
-> against a schema-1 nvstats-service (all deployed hosts run v1.3.0 / schema 1 as of 2026-12-14).
+> **BREAKING CHANGE (v2.0.0, 2026-12-15) — requires nvstats-service 2.0.0 (schema 2).**
+> nvtop 2.0.0 reads the unified `tasks[]` array that nvstats-service 2.0.0 emits in place of
+> `gpu_procs[]`. Against an older **schema-1 daemon (nvstats-service 1.x)** the gauges, History and
+> Details pages still work, but the Processes page shows **"Update nvstats-service"** (and so does
+> the Details page) until the daemon is upgraded. To stay on a schema-1 daemon, use nvtop 1.3.2.
+> Also changed: the Processes page now shows the daemon's task title (e.g. `llama.cpp [model]`)
+> instead of `argv0` plus every CLI flag, because the minimal view no longer carries the command
+> line. See [SCHEMA2_MIGRATION.md](./SCHEMA2_MIGRATION.md) for the wire-format details.
 
 A MicroPython GPU monitor for the Vobot Mini Dock.
 
@@ -26,7 +20,7 @@ The app currently provides a 4-page UI:
 - Gauges page with GPU, memory, temperature, and power/memory bars
 - History page with GPU, memory, temperature, power, and CPU trend lines (same five lines and colors as knvtop and onvtop) plus 25/50/75% gridlines (30 samples, about 150 seconds at the default poll interval)
 - Details page with clocks, PCIe info, performance state, throttle reasons, and nvstats/app build info
-- Processes page listing the top GPU-memory processes, with full command-line args and its own encoder-driven scroll mode
+- Processes page listing the top GPU tasks (LLM engines and plain GPU processes, by their daemon-resolved title) with its own encoder-driven scroll mode
 
 Gauges/History auto-cycle between themselves; Details/Processes are manual-only detours (auto-cycle resumes once you leave them). All pages can also be changed directly with the Vobot rotary encoder.
 
@@ -38,7 +32,7 @@ Gauges/History auto-cycle between themselves; Details/Processes are manual-only 
 - Power draw bar and memory usage bar
 - Rolling history chart for GPU %, memory %, temperature, power (% of cap), and host CPU %, with 25/50/75% gridlines and a 0%/100% border
 - Details page with clocks, PCIe link, P-state, throttle reason text, and the service's + app's git commit (so you always know what's actually running)
-- Processes page: top GPU-memory processes, each showing `argv0`, `GPU/CPU/PID`, and every CLI flag on its own line, separated by a rule; press **ENTER** to toggle a content-scroll mode where the encoder scrolls the list instead of paging apps (press **ENTER** or **ESC** to exit back to normal paging)
+- Processes page: up to 5 GPU tasks as ranked by the daemon, each showing its task title and `GPU/CPU/PID`, separated by a rule; press **ENTER** to toggle a content-scroll mode where the encoder scrolls the list instead of paging apps (press **ENTER** or **ESC** to exit back to normal paging)
 - Configurable polling interval and page auto-cycle
 - Multi-GPU hosts: the service reports GPU 0 by default; pick another with `NVSTATS_GPU_INDEX` in the service config
 - Failed polls clear stale readings and graph history; after two consecutive failures, a full-screen offline view shows the configured API URL
@@ -93,7 +87,7 @@ Install on the GPU host (see the nvstats-service README for details):
 sudo ./install.sh --system --port 8039
 ```
 
-The response is a compact payload (GPU stats + top 5 processes, about 1-3 KB) sized for the dock's small RAM. If you used the old `vobot-gpu-daemon`, running the nvstats installer removes it.
+The response is a compact payload (GPU stats + up to 5 ranked tasks, about 2 KB) sized for the dock's small RAM. If you used the old `vobot-gpu-daemon`, running the nvstats installer removes it.
 
 ## Configuration
 
@@ -169,17 +163,15 @@ When in doubt, Thonny file upload is still the least annoying option on Windows.
 
 #### Processes
 
-- Top GPU-memory processes (by default the top 4), each rendered as:
+- Up to 5 GPU tasks, in the order the daemon ranks them (VRAM descending, NPU tasks last), each rendered as:
   ```
-  /opt/llama-cpp/bin/llama-server
+  llama.cpp [qwen4-35b]
   GPU: 5460 MiB   CPU: 1%   PID: 3237629
-  --foo bar
-  --fee fum
   ```
 
-  (argv0, then a summary line, then every CLI flag with its value on its own line)
+  (the daemon's task title, then a summary line; NPU tasks show `NPU:` instead of `GPU:`)
 - A dashed rule separates consecutive processes
-- Press **ENTER** to enter scroll mode (header turns blue, "ENTER/ESC to exit") — the encoder then scrolls the list instead of changing pages, so long argument lists are fully readable
+- Press **ENTER** to enter scroll mode (header turns blue, "ENTER/ESC to exit") — the encoder then scrolls the list instead of changing pages, so long lists and titles are fully readable
 
 ## Troubleshooting
 
@@ -217,7 +209,7 @@ curl http://proxmox.home.lan:8039/api/v1/sample
 
 ## Technical Details
 
-- **Version:** 1.2.0
+- **Version:** 2.0.0 (requires nvstats-service schema 2)
 - **Platform:** ESP32-S3 (MicroPython)
 - **UI Framework:** LVGL
 - **Dependencies:** `urequests`, `utime`, `lvgl`, `peripherals`

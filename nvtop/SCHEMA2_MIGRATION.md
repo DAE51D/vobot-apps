@@ -1,11 +1,10 @@
 # nvtop app: nvstats-service schema 2 migration guide
 
-> **Status (2026-12-15):** nvstats-service **2.0.0 (schema 2) is implemented and deployed** on all
-> hosts (EVO-X2, Proxmox, LXC 106; commit `e3b33e9` on branch `unified-task-cards`, not yet
-> tagged/merged while the owner live-tests). The three desktop clients (onvtop, knvtop, turzx) already
-> speak schema 2. **This app is the only remaining schema-1 consumer and its Processes page is
-> broken against a 2.0.0 daemon until updated** (it reads the removed `gpu_procs`). This file is the
-> exact change list, verified against a live minimal-view sample from EVO-X2 on 2026-12-15.
+> **Status (2026-12-15): DONE in nvtop 2.0.0** (commit `665e5ba`). nvstats-service 2.0.0 (schema 2,
+> commit `e3b33e9`) is deployed on all hosts. The app uses the minimal view with no flag lines
+> (option 1 below), renders the daemon's ranked `tasks[]` in order (max 5), and gates on
+> `schema == 2`. It was versioned 2.0.0 rather than the 1.4.0 suggested below because it no longer
+> works against schema-1 daemons. The rest of this file is kept as the reference change list.
 > Design spec and plan: `Code/docs/superpowers/specs/2026-12-14-nvstats-unified-task-cards-design.md`
 > and `.../plans/2026-12-14-nvstats-unified-task-cards.md`.
 
