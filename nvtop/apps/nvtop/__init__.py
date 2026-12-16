@@ -7,7 +7,10 @@ import _thread
 # Note the case-sensitivity of this {NAME} when constructing the f'A:apps/{NAME}/resources/
 # https://dock.myvobot.com/developer/getting_started/#important-resource-file-path-configuration
 NAME = "nvtop"
-VERSION = "1.3.2"
+VERSION = "2.0.0"  # 2.0.0: requires nvstats-service schema 2 (tasks[]); breaking vs schema-1 daemons
+SCHEMA = 2  # nvstats-service wire schema this app understands
+MAX_PROCS = 5  # the daemon's minimal view sends at most 5 ranked tasks (MINIMAL_PROCS)
+MAX_TITLE_CHARS = 120  # titles can embed long model paths; bound the label text on the heap
 __version__ = VERSION
 GIT_COMMIT = "unknown"  # stamped at deploy time from `git rev-parse --short HEAD`
 ICON = "A:apps/nvtop/resources/icon.png"
@@ -32,7 +35,6 @@ AUTO_CYCLE_PAGES = 2
 PROCESS_HEADER_TEXT = "Processes (Top GPU Mem)"
 PROCESS_HEADER_SCROLL_TEXT = "Processes - ENTER/ESC to exit scroll"
 PROCESS_SCROLL_STEP = 60  # px per encoder click while scrolling the process list
-MAX_CMD_CHARS = 400  # cap raw command length before tokenizing (e.g. ffmpeg filter graphs can run 2000+ chars)
 
 # Globals
 _scr = None
@@ -82,6 +84,7 @@ _metrics = {
     'pstate': '?',
     'throttle': 'None',
     'processes': [],
+    'schema': None,
     'npu_present': False,
     'npu_readable': False,
     'npu_name': '',
@@ -344,23 +347,29 @@ def apply_fetch_result(data):
         _metrics['throttle'] = str(g.get('throttle') or 'None')
 
         norm = []
-        for p in data.get('gpu_procs') or []:
-            if not isinstance(p, dict):
-                continue
-            name = str(p.get('name') or '?')
-            norm.append({
-                'pid': str(p.get('pid') or '?'),
-                'name': name,
-                'gpu_mem_mib': float(p.get('vram_kb') or 0) / 1024.0,
-                'cpu_percent': p.get('cpu_pct'),
-                'command': str(p.get('cmdline') or name),
-                'is_npu': 'npu' in (p.get('type') or []),
-            })
-        norm.sort(key=lambda item: item.get('gpu_mem_mib') or 0, reverse=True)
-        # NPU processes often report no memory and would sort last, so one of the
-        # four rows is reserved for them (same idea as nvstats' own minimal view).
-        npu_procs = [p for p in norm if p['is_npu']][:1]
-        _metrics['processes'] = [p for p in norm if not p['is_npu']][:4 - len(npu_procs)] + npu_procs
+        # Schema gate: gauges/history/details are unchanged, but the process list
+        # only exists in schema 2 (`tasks[]`). Say which side is stale instead of
+        # silently showing an empty Processes page.
+        _metrics['schema'] = data.get('schema')
+        if _metrics['schema'] == SCHEMA:
+            for p in data.get('tasks') or []:
+                if not isinstance(p, dict):
+                    continue
+                proc = p.get('process') or {}
+                pgpu = p.get('gpu') or {}
+                task = p.get('task') or {}
+                name = str(proc.get('name') or '?')
+                norm.append({
+                    'pid': str(p.get('pid') or '?'),
+                    'name': name,
+                    'gpu_mem_mib': float(pgpu.get('vram_kb') or 0) / 1024.0,
+                    'cpu_percent': proc.get('cpu_pct'),
+                    'title': str(task.get('title') or name)[:MAX_TITLE_CHARS],
+                    'is_npu': 'npu' in (pgpu.get('types') or []),
+                })
+        # The daemon already ranked these (VRAM desc, NPU tasks appended last, at most
+        # 5), so render them in the order received -- re-sorting would bury NPU rows.
+        _metrics['processes'] = norm[:MAX_PROCS]
 
         # npu is null/absent on hosts without one; every NPU element stays hidden then.
         npu = data.get('npu')
@@ -853,48 +862,20 @@ def _fill_history_chart():
 
 
 def _format_process_block(p):
-    """Render one process as: argv0, a GPU/CPU/PID summary line, then each CLI
-    flag (with its value, if any) on its own line -- e.g.:
+    """Render one task as the daemon's display title, then a GPU/CPU/PID summary:
 
-        /opt/llama-cpp/bin/llama-server
+        llama.cpp [qwen4-35b]
         GPU: 5460 MiB / CPU: 1% / PID: 8675309
-        --foo bar
-        --fee fum
+
+    The minimal view carries no argv, so there are no per-flag lines.
     """
     pid = p.get('pid') or '?'
-    name = p.get('name') or '?'
     gm = p.get('gpu_mem_mib') or 0
     cpu = p.get('cpu_percent')
-    cmd = p.get('command') or name
-
-    # Some processes (e.g. ffmpeg with a filter_complex graph) report command lines
-    # thousands of characters long. Cap it up front so tokenizing/joining stays cheap
-    # and bounded on constrained MicroPython heap.
-    if cmd and len(cmd) > MAX_CMD_CHARS:
-        cmd = cmd[:MAX_CMD_CHARS] + "..."
-
-    tokens = cmd.split() if cmd else []
-    argv0 = tokens[0] if tokens else name
-
-    # Group each flag with its value(s): a new line starts at every "-"-prefixed
-    # token, and any following non-flag tokens are appended to that same line.
-    arg_lines = []
-    cur = None
-    for tok in tokens[1:]:
-        if tok.startswith('-'):
-            if cur is not None:
-                arg_lines.append(cur)
-            cur = tok
-        else:
-            cur = f"{cur} {tok}" if cur is not None else tok
-    if cur is not None:
-        arg_lines.append(cur)
-
+    title = p.get('title') or p.get('name') or '?'
     cpu_txt = f"{cpu:.0f}%" if isinstance(cpu, (int, float)) else "?"
     device = "NPU" if p.get('is_npu') else "GPU"
-    lines = [argv0, f"{device}: {gm:.0f} MiB / CPU: {cpu_txt} / PID: {pid}"]
-    lines.extend(arg_lines)
-    return "\n".join(lines)
+    return f"{title}\n{device}: {gm:.0f} MiB / CPU: {cpu_txt} / PID: {pid}"
 
 
 def _update_ui_for_current_page():
@@ -979,6 +960,8 @@ def _update_ui_for_current_page():
                 lines.append(f"{npu_name}: {_metrics['npu_util']:.0f}% @ {_metrics['npu_clock_mhz']}/{_metrics['npu_clock_max_mhz']} MHz")
             else:
                 lines.append(f"{npu_name}: N/A ({_metrics['npu_reason'] or 'unreadable'})")
+        if _metrics.get('schema') != SCHEMA:
+            lines.append(f"Update nvstats-service (schema {_metrics.get('schema') or '?'}, need {SCHEMA})")
         lines += [
             f"nvstats: v{daemon_version}/{daemon_backend} ({daemon_commit})",
             f"App: {VERSION} ({GIT_COMMIT})",
@@ -987,7 +970,9 @@ def _update_ui_for_current_page():
 
     else:  # page 3: processes
         procs = _metrics.get('processes') or []
-        if not procs:
+        if _metrics.get('schema') != SCHEMA:
+            _ui['process_body'].set_text(f"Update nvstats-service\n(schema {_metrics.get('schema') or '?'}, need {SCHEMA})")
+        elif not procs:
             _ui['process_body'].set_text("No process data from daemon")
         else:
             try:
